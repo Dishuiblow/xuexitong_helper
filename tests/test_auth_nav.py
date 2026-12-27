@@ -1,14 +1,19 @@
 """Offline tests for manual sign-in, catalog discovery and navigation."""
 
-from unittest.mock import Mock, patch
+import subprocess
+import sys
+from pathlib import Path
+from unittest.mock import Mock, call, patch
 
 import pytest
 from playwright.sync_api import Error, sync_playwright
 
+from xuexitong_helper import auth_profile
 from xuexitong_helper.auth_profile import AuthManager
 from xuexitong_helper.contracts import (
     AppConfig,
     AuthManagerProtocol,
+    BrowserSession,
     CourseNavigatorProtocol,
     SelectorConfig,
     TaskUnit,
@@ -65,6 +70,142 @@ def test_no_available_browser(tmp_path):
     playwright.chromium.launch_persistent_context.side_effect = Error("missing")
     with pytest.raises(Error, match="missing"):
         AuthManager().launch_context(playwright, AppConfig(profile_dir=str(tmp_path)))
+
+
+def test_explicit_executable_takes_priority(tmp_path):
+    executable = tmp_path / "custom browser.exe"
+    executable.touch()
+    config = AppConfig(browser_executable=str(executable))
+    assert auth_profile.resolve_browser_executable(config) == str(executable)
+
+
+@pytest.mark.parametrize("channel, expected", [
+    ("msedge", r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"),
+    ("chrome", r"C:\Program Files\Google\Chrome\Application\chrome.exe"),
+])
+def test_preferred_installation(channel, expected):
+    with patch.object(Path, "is_file", return_value=True), patch("shutil.which") as which:
+        assert auth_profile.resolve_browser_executable(AppConfig(browser_channel=channel)) == expected
+        which.assert_not_called()
+
+
+@pytest.mark.parametrize("channel, attempts", [
+    ("msedge", ["msedge", "msedge.exe", "chrome"]),
+    ("chrome", ["chrome", "msedge"]),
+])
+def test_browser_path_fallback(channel, attempts):
+    config = AppConfig(browser_channel=channel, browser_executable="missing.exe")
+    with patch.object(Path, "is_file", return_value=False), patch("shutil.which") as which:
+        which.side_effect = [None] * (len(attempts) - 1) + ["found.exe"]
+        assert auth_profile.resolve_browser_executable(config) == "found.exe"
+        assert which.call_args_list == [call(name) for name in attempts]
+
+
+def test_missing_browser_executable():
+    with patch.object(Path, "is_file", return_value=False), patch("shutil.which", return_value=None):
+        with pytest.raises(FileNotFoundError, match="browser_executable"):
+            auth_profile.resolve_browser_executable(AppConfig())
+
+
+@pytest.mark.parametrize("port, headless, url", [(None, False, COURSE), (9321, True, "")])
+def test_launch_detached_session(tmp_path, port, headless, url):
+    profile = tmp_path / "new profile"
+    config = AppConfig(profile_dir=str(profile), cdp_port=port, headless=headless, course_url=url)
+    playwright = Mock()
+    connect = playwright.chromium.connect_over_cdp
+    browser = connect.return_value
+    browser.contexts = [Mock(), Mock()]
+    with (
+        patch.object(auth_profile, "resolve_browser_executable", return_value="edge.exe"),
+        patch("socket.socket") as socket,
+        patch("subprocess.Popen") as popen,
+        patch.object(auth_profile, "HTTPConnection") as http,
+        patch("time.sleep") as sleep,
+    ):
+        sock = socket.return_value.__enter__.return_value
+        sock.getsockname.return_value = ("127.0.0.1", 9321)
+        probe = http.return_value
+        probe.getresponse.side_effect = [ConnectionRefusedError(), Mock(status=503), Mock(status=200)]
+        session = AuthManager().launch_detached_session(playwright, config)
+        if port is None:
+            sock.bind.assert_called_once_with(("127.0.0.1", 0))
+        else:
+            socket.assert_not_called()
+        assert probe.request.call_args_list == [call("GET", "/json/version")] * 3
+        assert probe.close.call_count == 3
+        assert sleep.call_count == (2 if port is None else 1)
+        assert http.call_args.args == ("127.0.0.1", 9321)
+    assert profile.is_dir()
+    popen.assert_called_once()
+    args = popen.call_args.args[0]
+    assert args[0] == "edge.exe"
+    assert args[-1] == (url or "https://i.chaoxing.com/")
+    assert set(args) >= {
+        "--remote-debugging-port=9321", f"--user-data-dir={profile.resolve()}",
+        "--no-first-run", "--no-default-browser-check", *auth_profile._PLAYBACK_ARGS,
+        "--headless=new" if headless else "--new-window",
+    }
+    options = popen.call_args.kwargs
+    assert options["stdin"] == options["stdout"] == options["stderr"] == subprocess.DEVNULL
+    assert options["close_fds"] is True
+    if sys.platform == "win32":
+        assert options["creationflags"] == subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
+    else:
+        assert options["start_new_session"] is True
+    connect.assert_called_once_with("http://127.0.0.1:9321")
+    assert session == BrowserSession(
+        browser.contexts[0], browser, popen.return_value, "http://127.0.0.1:9321", detached=True
+    )
+    popen.return_value.terminate.assert_not_called()
+
+
+def test_reuse_detached_session_without_local_installation(tmp_path):
+    profile = tmp_path / "unused"
+    playwright = Mock()
+    connect = playwright.chromium.connect_over_cdp
+    browser = connect.return_value
+    browser.contexts = []
+    with (
+        patch.object(auth_profile, "HTTPConnection") as http,
+        patch.object(auth_profile, "resolve_browser_executable") as resolve,
+        patch("subprocess.Popen") as popen,
+    ):
+        http.return_value.getresponse.return_value.status = 200
+        config = AppConfig(profile_dir=str(profile), cdp_port=9222)
+        session = AuthManager().launch_detached_session(playwright, config)
+    resolve.assert_not_called()
+    popen.assert_not_called()
+    assert not profile.exists()
+    connect.assert_called_once_with("http://127.0.0.1:9222")
+    browser.new_context.assert_called_once_with()
+    assert session == BrowserSession(
+        browser.new_context.return_value, browser, None, "http://127.0.0.1:9222",
+        detached=True, reused_existing=True,
+    )
+
+
+def test_detached_timeout_cleans_up_new_process(tmp_path):
+    playwright = Mock()
+    config = AppConfig(profile_dir=str(tmp_path), cdp_port=9222)
+    with (
+        patch.object(auth_profile, "resolve_browser_executable", return_value="edge.exe"),
+        patch.object(auth_profile, "HTTPConnection", side_effect=ConnectionRefusedError),
+        patch("subprocess.Popen") as popen,
+        patch("time.monotonic", side_effect=[0, 21]),
+        pytest.raises(TimeoutError, match="9222"),
+    ):
+        AuthManager().launch_detached_session(playwright, config)
+    popen.return_value.terminate.assert_called_once_with()
+    playwright.chromium.connect_over_cdp.assert_not_called()
+
+
+@pytest.mark.parametrize("detached", [True, False])
+def test_disconnect_preserves_detached_browser(detached):
+    session = BrowserSession(context=Mock(), browser=Mock(), process=Mock(), detached=detached)
+    AuthManager().disconnect_session(session)
+    assert session.context.close.call_count == int(not detached)
+    assert session.browser.close.call_count == int(detached)
+    assert not session.process.mock_calls
 
 
 def auth_page(url, **elements):
