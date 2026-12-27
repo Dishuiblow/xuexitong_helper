@@ -104,9 +104,37 @@ class SelectorConfig:
     chapter_tab_selectors: list[str] = field(
         default_factory=lambda: [
             "li[dataname='zj'] a",
+            "li[dataname='zj']",
             "a[title='章节']",
             "[data-tab='chapters']",
             "a[href*='studentcourse']",
+        ]
+    )
+    chapter_frame_selectors: list[str] = field(
+        default_factory=lambda: [
+            "iframe#frame_content-zj",
+            "iframe[src*='studentcourse']",
+            "iframe[src*='mooc2-ans/mycourse/studentcourse']",
+        ]
+    )
+    excluded_frame_ids: list[str] = field(
+        default_factory=lambda: [
+            "frame_content-rw",
+            "frame_content-zy",
+            "frame_content-ks",
+            "frame_content-tz",
+            "frame_content-tl",
+            "frame_content-hd",
+        ]
+    )
+    task_tab_active_selectors: list[str] = field(
+        default_factory=lambda: [
+            "li[dataname='rw'].curNav",
+            "li[dataname='hd'].curNav",
+            "li[dataname='zy'].curNav",
+            "li[dataname='rw'].active",
+            "iframe#frame_content-rw",
+            "iframe#frame_content-zy",
         ]
     )
     chapter_item_selectors: list[str] = field(
@@ -348,6 +376,19 @@ class DetectedVideoSession:
     reason: str = ""
 
 
+@dataclass
+class ChapterPageMatch:
+    """Result of locating an authentic course Chapters (章节) page across open tabs."""
+
+    found: bool
+    page: Optional[Any] = None
+    page_url: str = ""
+    page_title: str = ""
+    units: list[TaskUnit] = field(default_factory=list)
+    on_task_tab: bool = False
+    reason: str = ""
+
+
 @runtime_checkable
 class AuthManagerProtocol(Protocol):
     """Manages persistent browser profile, detached CDP Edge, and manual login."""
@@ -380,9 +421,17 @@ class AuthManagerProtocol(Protocol):
 
 @runtime_checkable
 class CourseNavigatorProtocol(Protocol):
-    """Discovers courses, scans ordered chapters, and navigates between units."""
+    """Discovers courses, locates authentic Chapters pages, and navigates between units."""
 
     def list_courses(self, context_or_page: Any) -> list[CourseInfo]: ...
+
+    def is_on_task_tab(self, page: Any) -> bool: ...
+
+    def find_chapter_page(
+        self,
+        context_or_page: Any,
+        completed_ids: Optional[set[str]] = None,
+    ) -> ChapterPageMatch: ...
 
     def open_course_chapters(self, page: Any, course: CourseInfo) -> Any: ...
 
