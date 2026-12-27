@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "xuexitong-helper"
+version = "0.1.0"
+description = "基于 Playwright 的学习通后台自动连播与异常认证提醒助手"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "playwright>=1.45.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+]
+
+[project.scripts]
+xuexitong-helper = "xuexitong_helper.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]

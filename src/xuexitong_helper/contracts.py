@@ -1,0 +1,357 @@
+"""Frozen shared contracts for xuexitong-helper.
+
+Owned solely by the coordinator (gemini-lead).
+Parallel implementation slices MUST import these types and MUST NOT modify this file.
+"""
+
+from __future__ import annotations
+
+import json
+from dataclasses import asdict, dataclass, field
+from enum import Enum
+from pathlib import Path
+from typing import Any, Callable, Optional, Protocol, runtime_checkable
+
+
+class RunnerState(str, Enum):
+    """Lifecycle states for the course playback state machine."""
+
+    INIT = "init"
+    LOGIN_REQUIRED = "login_required"
+    SCANNING = "scanning"
+    PLAYING = "playing"
+    WAITING_HUMAN = "waiting_human"
+    NEXT_UNIT = "next_unit"
+    COMPLETED = "completed"
+    ERROR = "error"
+
+
+class AuthAlertKind(str, Enum):
+    """Non-login authentication / verification triggers requiring human action."""
+
+    CAPTCHA = "captcha"
+    FACE_VERIFY = "face_verify"
+    POPUP_QUIZ = "popup_quiz"
+    SESSION_EXPIRED = "session_expired"
+    UNKNOWN_VERIFY = "unknown_verify"
+
+
+@dataclass
+class AppConfig:
+    """Runtime configuration for the playback assistant."""
+
+    course_url: str = "https://i.chaoxing.com/"
+    profile_dir: str = "./.browser-profile"
+    browser_channel: str = "msedge"
+    headless: bool = False
+    target_speed: float = 2.0
+    muted: bool = True
+    poll_interval_sec: float = 3.0
+    stall_timeout_sec: float = 25.0
+    human_wait_poll_sec: float = 2.0
+    alert_cooldown_sec: float = 30.0
+    enable_sound_alert: bool = True
+    enable_desktop_toast: bool = True
+    state_file: str = "./.xuexitong_state.json"
+    selectors_file: Optional[str] = None
+
+
+@dataclass
+class SelectorConfig:
+    """Centralized DOM selector configuration with safe defaults for Chaoxing."""
+
+    login_url_patterns: list[str] = field(
+        default_factory=lambda: [
+            "passport2.chaoxing.com/login",
+            "passport2.chaoxing.com/mlogin",
+            "passport2.chaoxing.com/fanyalogin",
+        ]
+    )
+    login_dom_selectors: list[str] = field(
+        default_factory=lambda: [
+            "input#phone",
+            "input#pwd",
+            "button#loginBtn",
+            "form[action*='login']",
+        ]
+    )
+    logged_in_dom_selectors: list[str] = field(
+        default_factory=lambda: [
+            ".user-info",
+            ".personalName",
+            ".chapter_item",
+            ".posCatalog_select",
+            "#coursetree",
+            "iframe#frame_content",
+        ]
+    )
+    chapter_item_selectors: list[str] = field(
+        default_factory=lambda: [
+            ".posCatalog_select",
+            ".chapter_item",
+            ".ncells h4 a",
+            ".catalog_level a",
+            "[data-unit-id]",
+        ]
+    )
+    unfinished_badge_selectors: list[str] = field(
+        default_factory=lambda: [
+            ".orangeNew",
+            ".icon_orange",
+            ".jobUnfinishCount",
+            "[data-completed='false']",
+        ]
+    )
+    finished_badge_selectors: list[str] = field(
+        default_factory=lambda: [
+            ".icon_Completed",
+            ".ans-job-finished",
+            ".catalog_points_yi",
+            "[data-completed='true']",
+        ]
+    )
+    video_iframe_selectors: list[str] = field(
+        default_factory=lambda: [
+            "iframe[src*='ananas/modules/video']",
+            "iframe.ans-insertvideo-online",
+            "iframe#iframe",
+            "iframe",
+        ]
+    )
+    play_button_selectors: list[str] = field(
+        default_factory=lambda: [
+            "button.vjs-big-play-button",
+            ".vjs-play-control.vjs-paused",
+            "button[title*='播放']",
+            "[aria-label*='Play']",
+        ]
+    )
+    speed_menu_selectors: list[str] = field(
+        default_factory=lambda: [
+            ".vjs-playback-rate",
+            ".vjs-playback-rate .vjs-menu-button",
+            "button[title*='倍速']",
+            "[data-role='speed-menu']",
+        ]
+    )
+    speed_option_selectors: list[str] = field(
+        default_factory=lambda: [
+            ".vjs-playback-rate .vjs-menu-item",
+            ".vjs-menu-content li",
+            "[data-speed]",
+            "button[data-rate]",
+        ]
+    )
+    captcha_selectors: list[str] = field(
+        default_factory=lambda: [
+            ".cx_captcha",
+            "#captcha",
+            ".nc_wrapper",
+            ".geetest_panel",
+            ".yidun_popup",
+            "img[src*='captcha']",
+            "img[src*='verifyCode']",
+            "[data-auth-kind='captcha']",
+        ]
+    )
+    face_verify_selectors: list[str] = field(
+        default_factory=lambda: [
+            ".face-verify",
+            "#faceVerifyModal",
+            "[class*='faceVerify']",
+            "[class*='face-recognition']",
+            "[data-auth-kind='face_verify']",
+        ]
+    )
+    popup_quiz_selectors: list[str] = field(
+        default_factory=lambda: [
+            ".ans-videoquiz",
+            ".tkTopic",
+            "#videoquiz",
+            "[data-auth-kind='popup_quiz']",
+        ]
+    )
+    generic_verify_selectors: list[str] = field(
+        default_factory=lambda: [
+            ".security-verify",
+            ".verify-modal",
+            "[data-auth-kind='unknown_verify']",
+        ]
+    )
+
+
+def load_selectors(path: Optional[str] = None) -> SelectorConfig:
+    """Load default SelectorConfig and optionally merge JSON overrides."""
+    config = SelectorConfig()
+    if not path:
+        return config
+    override_path = Path(path)
+    if not override_path.exists():
+        raise FileNotFoundError(f"Selectors file not found: {override_path}")
+    raw = json.loads(override_path.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        raise ValueError("Selectors JSON root must be an object")
+    valid_fields = set(asdict(config).keys())
+    for key, value in raw.items():
+        if key in valid_fields and isinstance(value, list):
+            setattr(config, key, [str(item) for item in value])
+    return config
+
+
+@dataclass
+class TaskUnit:
+    """A single navigable video chapter/unit within a course."""
+
+    unit_id: str
+    title: str
+    chapter_title: str = ""
+    url: str = ""
+    completed: bool = False
+    has_video: bool = True
+    metadata: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
+class PlaybackStatus:
+    """Snapshot of the active video player state."""
+
+    is_playing: bool
+    ended: bool
+    current_time: float
+    duration: float
+    playback_rate: float
+    muted: bool
+    speed_applied: bool = False
+    stalled: bool = False
+    error: Optional[str] = None
+
+
+@dataclass
+class AuthAlertEvent:
+    """Non-login authentication/verification event detected during playback."""
+
+    kind: AuthAlertKind
+    title: str
+    message: str
+    course_title: str = ""
+    unit_title: str = ""
+    page_url: str = ""
+    detected_at: str = ""
+    fingerprint: str = ""
+
+
+@dataclass
+class NotifyResult:
+    """Result returned by a Notifier implementation."""
+
+    sent: bool
+    channels: list[str] = field(default_factory=list)
+    suppressed_by_cooldown: bool = False
+    error: Optional[str] = None
+
+
+@dataclass
+class RunCheckpoint:
+    """Persisted progress checkpoint for resuming playback across restarts."""
+
+    course_url: str
+    completed_unit_ids: list[str] = field(default_factory=list)
+    last_unit_id: Optional[str] = None
+    last_state: str = RunnerState.INIT.value
+    updated_at: str = ""
+
+
+@runtime_checkable
+class AuthManagerProtocol(Protocol):
+    """Manages persistent browser profile and initial manual login."""
+
+    def launch_context(self, playwright: Any, config: AppConfig) -> Any: ...
+
+    def is_logged_in(self, page: Any) -> bool: ...
+
+    def ensure_logged_in(
+        self,
+        page: Any,
+        config: AppConfig,
+        prompt_fn: Optional[Callable[[str], None]] = None,
+        sleep_fn: Optional[Callable[[float], None]] = None,
+        timeout_sec: float = 600.0,
+    ) -> bool: ...
+
+
+@runtime_checkable
+class CourseNavigatorProtocol(Protocol):
+    """Discovers unfinished video units and navigates between chapters."""
+
+    def open_course(self, page: Any, course_url: str) -> None: ...
+
+    def scan_units(
+        self,
+        page: Any,
+        completed_ids: Optional[set[str]] = None,
+    ) -> list[TaskUnit]: ...
+
+    def find_next_unit(
+        self,
+        units: list[TaskUnit],
+        completed_ids: Optional[set[str]] = None,
+    ) -> Optional[TaskUnit]: ...
+
+    def navigate_to_unit(self, page: Any, unit: TaskUnit) -> bool: ...
+
+
+@runtime_checkable
+class PlayerControllerProtocol(Protocol):
+    """Controls real video playback, mute, 2x speed, and stall recovery."""
+
+    def locate_video_frame(self, page: Any) -> Optional[Any]: ...
+
+    def ensure_playing_and_speed(
+        self,
+        page: Any,
+        target_speed: float = 2.0,
+        muted: bool = True,
+    ) -> PlaybackStatus: ...
+
+    def read_status(self, page: Any) -> PlaybackStatus: ...
+
+    def enforce_speed(
+        self,
+        frame: Any,
+        target_speed: float = 2.0,
+    ) -> tuple[bool, float]: ...
+
+    def recover_if_stalled(
+        self,
+        page: Any,
+        status: PlaybackStatus,
+        stall_seconds: float,
+        stall_timeout_sec: float,
+        target_speed: float = 2.0,
+        muted: bool = True,
+    ) -> bool: ...
+
+
+@runtime_checkable
+class GuardDetectorProtocol(Protocol):
+    """Detects non-login authentication/verification prompts without bypassing them."""
+
+    def detect_non_login_auth(
+        self,
+        page: Any,
+        *,
+        is_initial_login_phase: bool = False,
+        course_title: str = "",
+        unit_title: str = "",
+    ) -> Optional[AuthAlertEvent]: ...
+
+    def is_auth_cleared(self, page: Any, event: AuthAlertEvent) -> bool: ...
+
+
+@runtime_checkable
+class NotifierProtocol(Protocol):
+    """Dispatches local alerts when non-login authentication is required."""
+
+    def notify_auth_required(self, event: AuthAlertEvent) -> NotifyResult: ...
+
+    def notify_info(self, title: str, message: str) -> NotifyResult: ...
