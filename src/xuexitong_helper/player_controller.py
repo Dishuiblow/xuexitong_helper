@@ -1,4 +1,4 @@
-"""Control the visible HTML video through Playwright's synchronous API."""
+"""Control HTML video and document viewers through Playwright's synchronous API."""
 
 from __future__ import annotations
 
@@ -7,15 +7,54 @@ import math
 import re
 from collections import deque
 from contextlib import contextmanager
-from typing import Any, Iterator, Optional
+from typing import Any, Callable, Iterator, Optional, Sequence
 from urllib.parse import parse_qsl, urlsplit
 
 from playwright.sync_api import Error
 
-from .contracts import DetectedVideoSession, PlaybackStatus, SelectorConfig, VideoTask
+from .contracts import (
+    DetectedVideoSession, PlaybackStatus, PptCompletionResult, PptTask, SelectorConfig, VideoTask,
+)
+from .guard_detector import is_work_url
 
 
 _TIMEOUT_MS = 800
+_PPT_EXTENSION = re.compile(r"\.(?:pptx?|pdf)\b", re.IGNORECASE)
+_PPT_FINISHED = """element => {
+    const card = element.closest('.ans-attach-ct');
+    return !!card && (card.matches('.ans-job-finished') ||
+        [...card.querySelectorAll('.ans-job-finished')].some(
+            badge => badge.closest('.ans-attach-ct') === card));
+}"""
+_PPT_SCROLL = """({selectors, advance}) => {
+    const candidates = [];
+    for (const selector of selectors) {
+        try { candidates.push(...document.querySelectorAll(selector)); }
+        catch { /* Ignore non-CSS selector overrides. */ }
+    }
+    candidates.push(document.scrollingElement, document.body);
+    const view = candidates.find(el => el && el.clientHeight > 0 &&
+        el.scrollHeight > el.clientHeight && getComputedStyle(el).visibility === 'visible' &&
+        (el === document.scrollingElement || !['visible', 'clip'].includes(getComputedStyle(el).overflowY)));
+    if (!view) return null;
+    const atBottom = () => view.scrollTop + view.clientHeight >= view.scrollHeight - 4;
+    if (advance) {
+        const step = Math.max(200, Math.floor(view.clientHeight * 0.8));
+        view.scrollTop += step;
+        if (atBottom()) view.scrollTop = view.scrollHeight;
+        view.dispatchEvent(new Event('scroll', {bubbles: true}));
+    }
+    return atBottom();
+}"""
+_NEXT_DISABLED = """button => button.matches(
+    ':disabled, [disabled], [aria-disabled="true"], .disabled, .disable, .is-disabled'
+)"""
+_PAGE_NUMBER = """() => {
+    const page = document.querySelector(
+        '#pageNumber, #pageNum, .pageNum, .page-number, .current-page, [aria-current="page"], [data-current-page]'
+    );
+    return page && (page.value || page.getAttribute('data-current-page') || page.textContent.trim());
+}"""
 _SPEED = re.compile(r"(\d+(?:\.\d+)?)\s*(?:x|×|倍速?)?", re.IGNORECASE)
 _SNAPSHOT = """video => ({
     paused: video.paused, ended: video.ended,
@@ -96,7 +135,26 @@ def _video(frame: Any) -> Any:
     return frame.locator("video:visible").first
 
 
-def _frames(page: Any) -> Iterator[Any]:
+def _document_children(frame: Any, children: Sequence[Any]) -> Sequence[Any]:
+    """Frame attachment order can differ from DOM order after a card is inserted."""
+    if len(children) < 2:
+        return children
+    ordered = []
+    try:
+        for node in frame.locator("iframe, frame").all():
+            handle = node.element_handle(timeout=_TIMEOUT_MS)
+            try:
+                child = handle.content_frame()
+                if child is not None:
+                    ordered.append(child)
+            finally:
+                handle.dispose()
+    except Error:
+        return children
+    return ordered or children
+
+
+def _frames(page: Any, *, dom_order: bool = False) -> Iterator[Any]:
     pending = deque(getattr(page, "frames", ()))
     pending.appendleft(getattr(page, "main_frame", page))
     seen = set()
@@ -105,7 +163,10 @@ def _frames(page: Any) -> Iterator[Any]:
         if frame is None or id(frame) in seen:
             continue
         seen.add(id(frame))
-        pending.extendleft(reversed(getattr(frame, "child_frames", ())))
+        children = getattr(frame, "child_frames", ())
+        if dom_order:
+            children = _document_children(frame, children)
+        pending.extendleft(reversed(children))
         yield frame
 
 
@@ -121,10 +182,14 @@ def _iframe_element(frame: Any) -> Iterator[Any]:
         iframe.dispose()
 
 
-def _task_metadata(iframe: Any, url: str, index: int) -> tuple[str, str]:
+def _iframe_attr(iframe: Any, key: str) -> str:
+    value = iframe.get_attribute(key) if iframe is not None else None
+    return value.strip() if isinstance(value, str) else ""
+
+
+def _task_metadata(iframe: Any, url: str, index: int, *, ppt: bool = False) -> tuple[str, str]:
     def attr(key: str) -> str:
-        value = iframe.get_attribute(key) if iframe is not None else None
-        return value.strip() if isinstance(value, str) else ""
+        return _iframe_attr(iframe, key)
 
     try:
         data = json.loads(attr("data") or "{}")
@@ -133,12 +198,28 @@ def _task_metadata(iframe: Any, url: str, index: int) -> tuple[str, str]:
     if not isinstance(data, dict):
         data = {}
     query = {k.lower(): v for k, v in parse_qsl(urlsplit(url).query)}
+    attr_id = (attr("jobid") or attr("objectid")) if ppt else (attr("objectid") or attr("jobid"))
     task_id = (
-        attr("objectid") or attr("jobid") or data.get("jobid") or data.get("objectId")
-        or data.get("objectid") or query.get("jobid") or query.get("objectid") or f"video-{index}"
+        attr_id or data.get("jobid") or data.get("objectId") or data.get("objectid")
+        or query.get("jobid") or query.get("objectid") or f"{'ppt' if ppt else 'video'}-{index}"
     )
     title = attr("title") or data.get("name") or data.get("title") or query.get("title") or ""
     return str(task_id), str(title)
+
+
+def _ppt_finished(frame: Any) -> bool:
+    with _iframe_element(frame) as iframe:
+        return iframe is not None and bool(iframe.evaluate(_PPT_FINISHED))
+
+
+def _next_page(frame: Any, selectors: list[str]) -> tuple[Optional[Any], bool]:
+    """Return an actionable control, or indicate a visible disabled last-page button."""
+    disabled = False
+    for button in _visible(frame, selectors):
+        if not button.evaluate(_NEXT_DISABLED, timeout=_TIMEOUT_MS):
+            return button, False
+        disabled = True
+    return None, disabled
 
 
 def _unavailable(muted: bool, error: str) -> PlaybackStatus:
@@ -179,6 +260,117 @@ class PlayerController:
             if not task.completed and task.task_id not in done:
                 return task
         return None
+
+    def list_ppt_tasks(self, page: Any) -> list[PptTask]:
+        tasks: list[PptTask] = []
+        seen: set[str] = set()
+        excluded = set()
+        for frame in _frames(page, dom_order=True):
+            try:
+                url = frame.url
+                with _iframe_element(frame) as iframe:
+                    src = _iframe_attr(iframe, "src")
+                    classes = _iframe_attr(iframe, "class")
+                    location = f"{url} {src}".lower()
+                    if (
+                        id(getattr(frame, "parent_frame", None)) in excluded
+                        or is_work_url(location) or "modules/video" in location
+                        or "ans-insertvideo-online" in classes
+                    ):
+                        excluded.add(id(frame))
+                        continue
+                    if frame.locator("video").all():
+                        continue
+                    if not (
+                        any(path in location for path in ("modules/pdf", "modules/ppt", "modules/doc"))
+                        or "ans-insertdoc-online" in classes
+                        or _PPT_EXTENSION.search(_iframe_attr(iframe, "data"))
+                        or any(frame.locator(s).all() for s in self.selectors.ppt_scroll_selectors)
+                    ):
+                        continue
+                    index = len(tasks)
+                    task_id, title = _task_metadata(iframe, url if "?" in url else src, index, ppt=True)
+                    if task_id in seen:
+                        continue
+                    completed = iframe is not None and bool(iframe.evaluate(_PPT_FINISHED))
+                    tasks.append(PptTask(task_id, frame, completed, index, title))
+                    seen.add(task_id)
+            except Error:
+                # A detached card should not hide its siblings.
+                continue
+        return tasks
+
+    def locate_unfinished_ppt_task(
+        self, page: Any, completed_task_ids: Optional[set[str]] = None
+    ) -> Optional[PptTask]:
+        done = completed_task_ids or set()
+        for task in self.list_ppt_tasks(page):
+            if not task.completed and task.task_id not in done:
+                return task
+        return None
+
+    def complete_ppt_task(
+        self,
+        page: Any,
+        task: PptTask,
+        *,
+        sleep_fn: Optional[Callable[[float], None]] = None,
+        max_steps: int = 120,
+    ) -> PptCompletionResult:
+        frame = task.frame
+        pages = 0
+
+        def pause() -> None:
+            if sleep_fn is None:
+                page.wait_for_timeout(150)
+            else:
+                sleep_fn(0.15)
+
+        def scroll(advance: bool) -> Optional[bool]:
+            return frame.evaluate(_PPT_SCROLL, {
+                "selectors": self.selectors.ppt_scroll_selectors, "advance": advance,
+            })
+
+        try:
+            if task.completed or _ppt_finished(frame):
+                return PptCompletionResult(True, True)
+            for _ in range(max_steps):
+                bottom = scroll(True)
+                if bottom is not None:
+                    pause()
+                    # A lazy viewer can append another page in response to the scroll.
+                    if not bottom or not scroll(False):
+                        continue
+                button, last = _next_page(frame, self.selectors.ppt_next_page_selectors)
+                if button is None:
+                    if bottom or last:
+                        break
+                    return PptCompletionResult(False, pages_advanced=pages, error="ppt_viewer_not_found")
+                before = frame.evaluate(_PAGE_NUMBER)
+                button.click(timeout=_TIMEOUT_MS)
+                pause()
+                button, last = _next_page(frame, self.selectors.ppt_next_page_selectors)
+                if button is not None and before and frame.evaluate(_PAGE_NUMBER) == before:
+                    if _ppt_finished(frame):
+                        break
+                    return PptCompletionResult(False, pages_advanced=pages, error="ppt_page_unchanged")
+                pages += 1
+                if button is None:
+                    bottom = scroll(False)
+                    if bottom or (last and bottom is None):
+                        break
+            else:
+                return PptCompletionResult(False, pages_advanced=pages, error="ppt_max_steps")
+
+            # Reaching the end is observable locally even if the card updates later.
+            for check in range(3):
+                if check:
+                    pause()
+                if _ppt_finished(frame):
+                    break
+            return PptCompletionResult(True, True, pages)
+        except Exception as exc:
+            return PptCompletionResult(False, pages_advanced=pages, error=str(exc))
 
     def locate_video_frame(self, page: Any) -> Optional[Any]:
         ready = []

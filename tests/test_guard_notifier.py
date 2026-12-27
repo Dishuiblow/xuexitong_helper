@@ -28,9 +28,12 @@ class Frame:
         self.parent_frame = parent
         self.visible = visible
         self.matches = {}
+        self.src = ""
 
     def frame_element(self):
-        return SimpleNamespace(is_visible=lambda: self.visible, dispose=lambda: None)
+        return SimpleNamespace(
+            is_visible=lambda: self.visible, get_attribute=lambda key: self.src, dispose=lambda: None
+        )
 
     def locator(self, selector):
         if selector == "html":
@@ -111,6 +114,55 @@ def test_only_visible_matches_in_visible_frames(page, selector, kind):
     nested.text = "人脸识别"
     nested.url = "https://passport2.chaoxing.com/login"
     assert detector.detect_non_login_auth(page) is None
+
+
+@pytest.mark.parametrize("path", [
+    "/ananas/modules/work/index.html", "/insertbbs", "/work/task", "/homework",
+    "/doHomeWorkNew", "/bbs", "/exam/start",
+])
+@pytest.mark.parametrize("index", [0, 1])
+def test_work_pages_and_their_descendants_ignore_quiz_matches(page, path, index):
+    page.frames[index].url = "https://example.test" + path
+    page.frames[index].matches[".tkTopic"] = [True]
+    page.frames[index].text = "课堂测验"
+    page.frames[2].text = "答题继续"
+    page.frames[2].matches["#videoquiz"] = [True]
+    assert GuardDetector().detect_non_login_auth(page) is None
+
+
+@pytest.mark.parametrize("text,kind", [
+    ("输入验证码", Kind.CAPTCHA), ("人脸识别", Kind.FACE_VERIFY),
+    ("登录已过期", Kind.SESSION_EXPIRED), ("身份认证", Kind.UNKNOWN_VERIFY),
+])
+def test_work_src_does_not_suppress_other_verification(page, text, kind):
+    page.frames[1].src = "/ananas/modules/work/"
+    page.frames[2].text = "视频弹题 " + text
+    assert GuardDetector().detect_non_login_auth(page).kind == kind
+
+
+@pytest.mark.parametrize("selector", [".ans-videoquiz", "#videoquiz", "[data-auth-kind='popup_quiz']"])
+def test_video_quiz_sibling_of_work_frame_still_blocks(page, selector):
+    work = page.frames[1]
+    work.url = "/ananas/modules/work/"
+    work.matches[".tkTopic"] = [True]
+    video = Frame(parent=page, url="/ananas/modules/video/")
+    page.frames.append(video)
+    video.matches[selector] = [True]
+    detector = GuardDetector()
+    event = detector.detect_non_login_auth(page)
+    assert event.kind == Kind.POPUP_QUIZ
+    video.matches.clear()
+    assert detector.is_auth_cleared(page, event)
+
+
+def test_generic_topic_requires_video_context(page):
+    page.matches[".tkTopic"] = [True]
+    page.text = "课堂测验\n章节作业\n学习提示"
+    detector = GuardDetector()
+    assert detector.detect_non_login_auth(page) is None
+    page.text = ""
+    page.url = "/ananas/modules/video/"
+    assert detector.detect_non_login_auth(page).kind == Kind.POPUP_QUIZ
 
 
 def test_global_priority_and_clearance(page):
