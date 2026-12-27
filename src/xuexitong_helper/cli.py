@@ -33,7 +33,15 @@ def build_parser() -> argparse.ArgumentParser:
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
     parser.add_argument("--course-url", default=defaults.course_url, help="课程目录网址")
-    parser.add_argument("--speed", type=_speed, default=defaults.target_speed, help="播放倍速")
+    parser.add_argument("--speed", type=_speed, help="指定播放倍速，交互时默认沿用视频当前倍速")
+    parser.add_argument(
+        "--non-interactive", dest="interactive", action="store_false", help="自动扫描课程目录",
+    )
+    parser.add_argument(
+        "--close-on-exit", dest="keep_browser_open", action="store_false", help="退出时关闭浏览器",
+    )
+    parser.add_argument("--cdp-port", type=int, help="浏览器 CDP 端口")
+    parser.add_argument("--browser-path", help="Edge 或 Chrome 可执行文件路径")
     parser.add_argument("--unmute", action="store_true", help="取消视频静音")
     parser.add_argument("--profile-dir", default=defaults.profile_dir, help="浏览器用户目录")
     parser.add_argument(
@@ -64,7 +72,12 @@ def parse_config(argv: Optional[list[str]] = None) -> tuple[AppConfig, argparse.
     args = build_parser().parse_args(argv)
     config = AppConfig(
         course_url=args.course_url,
-        target_speed=args.speed,
+        target_speed=AppConfig().target_speed if args.speed is None else args.speed,
+        preserve_user_speed=args.speed is None,
+        interactive=args.interactive,
+        keep_browser_open=args.keep_browser_open,
+        cdp_port=args.cdp_port,
+        browser_executable=args.browser_path,
         muted=not args.unmute,
         profile_dir=args.profile_dir,
         browser_channel=args.browser,
@@ -120,8 +133,10 @@ def main(argv: Optional[list[str]] = None) -> int:
             notifier=notifier,
             log_fn=print,
         )
-        return 0 if runner.run() is RunnerState.COMPLETED else 1
+        state = runner.run()
+        return 0 if state in (RunnerState.COMPLETED, RunnerState.INIT) else 1
     except KeyboardInterrupt:
+        print("已停止脚本，Edge 窗口保持打开。")
         return 130
     except Exception as exc:
         print(f"运行失败：{exc}", file=sys.stderr)

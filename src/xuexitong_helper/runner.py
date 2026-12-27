@@ -66,6 +66,8 @@ class CourseRunner:
         sleep_fn: Callable[[float], None] = time.sleep,
         clock_fn: Callable[[], float] = time.monotonic,
         log_fn: Optional[Callable[[str], None]] = None,
+        input_fn: Callable[[str], str] = input,
+        print_fn: Callable[[str], None] = print,
     ) -> None:
         self.config = config
         self.auth = auth
@@ -76,6 +78,8 @@ class CourseRunner:
         self._sleep = sleep_fn
         self._clock = clock_fn
         self._log = log_fn
+        self._input = input_fn
+        self._print = print_fn
         self._state = RunnerState.INIT
         self._checkpoint = load_checkpoint(config.state_file, config.course_url)
 
@@ -103,37 +107,116 @@ class CourseRunner:
             self._log(message)
         return self.state
 
-    def _next_unit(self, page: Any) -> Optional[TaskUnit]:
+    def _select_checkpoint(self, course_url: str) -> None:
+        if self.checkpoint.course_url != course_url:
+            self._checkpoint = load_checkpoint(self.config.state_file, course_url)
+
+    def _resolve_selected_unit(self, selected: TaskUnit, units: list[TaskUnit]) -> None:
+        """Replace the tab's temporary ID only when the catalog match is unique."""
+        matches = [u for u in units if selected.url and u.url == selected.url]
+        if not matches:
+            matches = [u for u in units if not u.url and u.title == selected.title]
+        if len(matches) != 1 or matches[0].unit_id == selected.unit_id:
+            return
+        catalog_id = matches[0].unit_id
+        ids = self.checkpoint.completed_unit_ids
+        ids.remove(selected.unit_id)
+        if catalog_id not in ids:
+            ids.append(catalog_id)
+        self.checkpoint.last_unit_id = catalog_id
+        self._save()
+
+    def _next_unit(self, page: Any, selected: Optional[TaskUnit]) -> Optional[TaskUnit]:
         self._transition(RunnerState.SCANNING)
-        if getattr(page, "url", None) != self.config.course_url:
+        if selected is None and getattr(page, "url", None) != self.config.course_url:
             self.navigator.open_course(page, self.config.course_url)
         completed = set(self.checkpoint.completed_unit_ids)
         units = self.navigator.scan_units(page, completed)
+        if selected is not None and self.checkpoint.last_unit_id == selected.unit_id:
+            self._resolve_selected_unit(selected, units)
+            completed = set(self.checkpoint.completed_unit_ids)
         return self.navigator.find_next_unit(units, completed)
 
-    def _play(self, page: Any) -> None:
+    def _play(self, page: Any, target_speed: float) -> None:
         self.player.ensure_playing_and_speed(
-            page, target_speed=self.config.target_speed, muted=self.config.muted
+            page, target_speed=target_speed, muted=self.config.muted
         )
+
+    def run_interactive(
+        self, context: Any, *, max_cycles: Optional[int] = None
+    ) -> RunnerState:
+        """Wait for a manually started video and monitor its tab in place."""
+        keep_open = self.config.keep_browser_open
+        window = "Edge 窗口保持打开" if keep_open else "Edge 窗口将关闭"
+        self._print(f"已在独立 Edge 窗口打开学习通。退出或完成后，{window}。")
+        self._print("请在 Edge 中登录学习通，选好课程并进入视频页，调好倍速后点击播放。")
+        exit_hint = "Edge 将保持打开" if keep_open else "Edge 将关闭"
+        prompt = f"是否已选好课、调好倍速并开启视频？输入 y 检测并启动，输入 n 退出（{exit_hint}）[y/n]: "
+        while True:
+            try:
+                answer = self._input(prompt).strip().lower()
+            except (EOFError, KeyboardInterrupt):
+                answer = "n"
+            if answer in ("n", "no"):
+                self._print(f"已退出，{window}。")
+                self._state = RunnerState.INIT
+                return self.state
+            if answer not in ("y", "yes"):
+                self._print("请输入 y 或 n")
+                continue
+            try:
+                detected = self.player.find_active_video_session(context)
+            except Exception as exc:
+                self._print(f"检测未通过：{exc}")
+                continue
+            if not detected.is_ready or detected.page is None:
+                self._print(f"检测未通过：{detected.reason}")
+                continue
+            break
+
+        target_speed = self.config.target_speed
+        rate = detected.status.playback_rate if detected.status else target_speed
+        if self.config.preserve_user_speed and rate > 0:
+            target_speed = rate
+        url = detected.page_url
+        title = detected.page_title or url or "当前视频"
+        selected = TaskUnit(unit_id=url or title, title=title, url=url)
+        self._print(f"已检测到《{title}》，当前倍速 {rate:g}x，连播倍速 {target_speed:g}x。")
+        self._print("已开启后台接管与非登录认证提醒。遇到验证或弹题时，请在 Edge 中手动处理。")
+        try:
+            self._select_checkpoint(url or self.config.course_url)
+            return self._monitor(detected.page, max_cycles, target_speed, selected)
+        except Exception as exc:
+            return self._fail(str(exc))
 
     def run_on_page(self, page: Any, *, max_cycles: Optional[int] = None) -> RunnerState:
         """Bound playback and human-verification polls together when testing."""
         try:
+            self._select_checkpoint(self.config.course_url)
             self._transition(RunnerState.LOGIN_REQUIRED)
             if not self.auth.ensure_logged_in(page, self.config):
                 return self._fail("登录失败或超时")
-            return self._monitor(page, max_cycles)
+            return self._monitor(page, max_cycles, self.config.target_speed)
         except Exception as exc:
             return self._fail(str(exc))
 
-    def _monitor(self, page: Any, max_cycles: Optional[int]) -> RunnerState:
+    def _monitor(
+        self, page: Any, max_cycles: Optional[int], target_speed: float,
+        selected: Optional[TaskUnit] = None,
+    ) -> RunnerState:
         config = self.config
-        unit: Optional[TaskUnit] = None
+        unit = selected
+        position = None
+        if unit is not None:
+            course_title = unit.title
+            self._checkpoint.last_unit_id = unit.unit_id
+            self._transition(RunnerState.PLAYING)
         pending: Optional[AuthAlertEvent] = None
         cycles = 0
         while max_cycles is None or cycles < max_cycles:
+            starting_next = unit is None and selected is not None
             if unit is None:
-                unit = self._next_unit(page)
+                unit = self._next_unit(page, selected)
                 if unit is None:
                     self._transition(RunnerState.COMPLETED)
                     self._save()
@@ -144,7 +227,8 @@ class CourseRunner:
                     return self._fail(f"无法打开任务点 {unit.title}")
                 self._checkpoint.last_unit_id = unit.unit_id
                 self._transition(RunnerState.PLAYING)
-                self._play(page)
+                if selected is None:
+                    self._play(page, target_speed)
                 position = None
 
             cycles += 1
@@ -167,24 +251,28 @@ class CourseRunner:
                     continue
                 pending = None
                 self._transition(RunnerState.PLAYING)
-                self._play(page)
+                self._play(page, target_speed)
                 # Time spent waiting for the user is never a playback stall.
                 position = None
+            elif starting_next:
+                # Check the new chapter for verification before touching its player.
+                self._play(page, target_speed)
 
             status = self.player.read_status(page)
             if status.ended:
-                self._checkpoint.completed_unit_ids.append(unit.unit_id)
+                if unit.unit_id not in self._checkpoint.completed_unit_ids:
+                    self._checkpoint.completed_unit_ids.append(unit.unit_id)
                 self._transition(RunnerState.NEXT_UNIT)
                 self._save()
                 unit = None
                 continue
 
             if (
-                abs(status.playback_rate - config.target_speed) > 0.05
+                abs(status.playback_rate - target_speed) > 0.05
                 or not status.is_playing
                 or status.muted != config.muted
             ):
-                self._play(page)
+                self._play(page, target_speed)
 
             now = self._clock()
             if position is None or position != status.current_time:
@@ -196,12 +284,17 @@ class CourseRunner:
                     status,
                     stall_seconds=now - last_progress,
                     stall_timeout_sec=config.stall_timeout_sec,
-                    target_speed=config.target_speed,
+                    target_speed=target_speed,
                     muted=config.muted,
                 )
                 last_progress = self._clock()
             self._sleep(config.poll_interval_sec)
         return self.state
+
+    @staticmethod
+    def _first_page(context: Any) -> Any:
+        pages = context.pages
+        return pages[0] if pages else context.new_page()
 
     def run(self, playwright_factory: Optional[Callable[[], Any]] = None) -> RunnerState:
         try:
@@ -210,10 +303,24 @@ class CourseRunner:
 
                 playwright_factory = sync_playwright
             with playwright_factory() as playwright:
+                if self.config.keep_browser_open and hasattr(self.auth, "launch_detached_session"):
+                    session = self.auth.launch_detached_session(playwright, self.config)
+                    try:
+                        if self.config.interactive:
+                            return self.run_interactive(session.context)
+                        return self.run_on_page(self._first_page(session.context))
+                    finally:
+                        self.auth.disconnect_session(session)
+
                 context = self.auth.launch_context(playwright, self.config)
                 try:
-                    pages = context.pages
-                    page = pages[0] if pages else context.new_page()
+                    page = self._first_page(context)
+                    if (
+                        self.config.interactive and not self.config.keep_browser_open
+                        and hasattr(self.player, "find_active_video_session")
+                    ):
+                        self.navigator.open_course(page, self.config.course_url)
+                        return self.run_interactive(context)
                     return self.run_on_page(page)
                 finally:
                     context.close()
