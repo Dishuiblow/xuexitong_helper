@@ -9,7 +9,7 @@ from urllib.parse import parse_qsl, urlsplit
 
 from playwright.sync_api import Error
 
-from .contracts import ChapterPageMatch, CourseInfo, SelectorConfig, TaskUnit
+from .contracts import ChapterPageMatch, CourseInfo, SelectorConfig, TaskKind, TaskUnit
 
 
 def parse_chapter_order(title: str, fallback_index: int = 0) -> tuple[int, ...]:
@@ -86,8 +86,8 @@ _READ_CATALOG = r"""
     const chapterTitle = chapter?.getAttribute('data-chapter-title') ||
         chapter?.querySelector('.chapter-title, .chapter_title, h2, h3')?.textContent || '';
     const href = attr('href').trim();
-    const video = attr('data-has-video') || attr('data-video');
-    const type = attr('data-type') || attr('data-task-type');
+    const video = (attr('data-has-video') || attr('data-video')).trim();
+    const type = (attr('data-type') || attr('data-task-type')).trim().toLowerCase();
     const name = item.querySelector('.title, .chapter_name, .posCatalog_name, .catalog_name');
     let title = attr('data-title') || name?.title || attr('title') || name?.textContent;
     if (!title) {
@@ -96,6 +96,12 @@ _READ_CATALOG = r"""
         label.querySelectorAll(badges).forEach(node => node.remove());
         title = label.textContent;
     }
+    const documentHint = /ppt|pdf|课件|讲义/i;
+    const isDocument = documentHint.test(title) || documentHint.test(item.textContent) ||
+        has('img[src*="ppt" i], img[src*="pdf" i]') ||
+        [item, ...item.querySelectorAll('[class], [title], [alt], [aria-label]')].some(node =>
+            ['class', 'title', 'alt', 'aria-label'].some(key =>
+                documentHint.test(node.getAttribute(key) || '')));
     let url = '';
     if (href && !href.startsWith('#') && !/^javascript:/i.test(href)) {
         try { url = new URL(href, item.baseURI).href; } catch { /* use click */ }
@@ -105,17 +111,34 @@ _READ_CATALOG = r"""
         title: title.trim(),
         chapter: chapterTitle.trim(),
         href: url,
+        newTab: attr('target').toLowerCase() === '_blank',
         clickSelector,
         onclick: attr('onclick') || item.querySelector('[onclick]')?.getAttribute('onclick') ||
             (/^javascript:/i.test(href) ? href : ''),
         count,
         completed: count !== null ? count === 0 : has(finished) && !has(unfinished),
-        video: video ? !/^(false|0|no)$/i.test(video) :
-            !/^(quiz|exam|homework|document|pdf|text|audio|reading)$/i.test(type)
+        type, video, isDocument
     };
   });
 }
 """
+
+
+def _task_kind(row: dict[str, Any]) -> Optional[TaskKind]:
+    """Leave untyped chapters eligible until their content can be inspected."""
+    kind = row["type"]
+    if row["video"].lower() in {"false", "0", "no"} or kind in {
+        "quiz", "work", "exam", "homework", "discuss", "bbs", "questionnaire",
+        "text", "audio", "reading",
+    }:
+        return TaskKind.OTHER
+    if kind == "video":
+        return TaskKind.VIDEO
+    if kind in {"ppt", "pptx", "pdf", "document"} or row["isDocument"]:
+        return TaskKind.PPT
+    if row["video"].lower() in {"true", "1", "yes"}:
+        return TaskKind.VIDEO
+    return None
 
 
 def _http_url(url: str) -> bool:
@@ -411,19 +434,23 @@ class CourseNavigator:
                 if unit_id in units:
                     continue
                 title = row["title"] or unit_id
+                kind = _task_kind(row)
+                metadata = _location(scope, frame_index, selector, index)
+                metadata["click_selector"] = row["clickSelector"]
+                if kind is not None:
+                    metadata["task_kind"] = kind.value
+                if row["newTab"]:
+                    metadata["new_tab"] = True
                 units[unit_id] = TaskUnit(
                     unit_id=unit_id,
                     title=title,
                     chapter_title=row["chapter"],
                     url=row["href"] if _http_url(row["href"]) else "",
                     completed=unit_id in checkpoint or row["completed"],
-                    has_video=row["video"],
+                    has_video=kind is not TaskKind.OTHER,
                     order_key=parse_chapter_order(title, len(units)),
                     unfinished_count=row["count"],
-                    metadata={
-                        **_location(scope, frame_index, selector, index),
-                        "click_selector": row["clickSelector"],
-                    },
+                    metadata=metadata,
                 )
         return list(units.values())
 
@@ -439,7 +466,7 @@ class CourseNavigator:
 
     def navigate_to_unit(self, page: Any, unit: TaskUnit) -> bool:
         try:
-            if _http_url(unit.url):
+            if _http_url(unit.url) and not unit.metadata.get("new_tab"):
                 self.open_course(page, unit.url)
                 return True
 
@@ -458,8 +485,7 @@ class CourseNavigator:
         except Exception:
             return False
 
-    @staticmethod
-    def _click_unit(page: Any, scope: Any, row: Any, action: Any, unit_id: str) -> bool:
+    def _click_unit(self, page: Any, scope: Any, row: Any, action: Any, unit_id: str) -> bool:
         # AJAX can leave the top URL unchanged and reload the same iframe URL.
         state = r"""([row], id) => {
             if (!row) return {};
@@ -472,19 +498,43 @@ class CourseNavigator:
         if not isinstance(before, dict):
             action.click(timeout=5000)
             return True
+
+        # The sidebar can live in a different frame from the main content.
+        selector = ", ".join([
+            "iframe#iframe", *self.selectors.ppt_iframe_selectors,
+            "a[href*='/work/']", "a[href*='/task/']", "a[href*='/exam/']",
+        ])
+        roots = [page] if scope is page else [page, scope]
+
+        def content_sources() -> set[tuple[int, str]]:
+            return {
+                (index, source)
+                for index, root in enumerate(roots)
+                for source in root.locator(selector).evaluate_all(
+                    "nodes => nodes.map(n => n.getAttribute('src') || n.getAttribute('href'))"
+                ) if source
+            }
+
+        sources = content_sources()
         url = page.url
         navigated = []
+        popups = []
         on_navigation = navigated.append
+        on_popup = popups.append
         page.on("framenavigated", on_navigation)
+        page.on("popup", on_popup)
         try:
             action.click(timeout=5000)
             for _ in range(12):
-                if page.url != url or any(
+                if popups or page.url != url or any(
                     f in (scope, page.main_frame) or f.name == "iframe" or "video" in f.url
+                    or re.search(r"/modules/(pdf|ppt)", f.url, re.I)
                     for f in navigated
                 ):
                     return True
                 try:
+                    if content_sources() - sources:
+                        return True
                     after = row.evaluate_all(state, unit_id)
                 except Error:
                     # A navigation event can arrive during the DOM probe.
@@ -494,4 +544,5 @@ class CourseNavigator:
                 page.wait_for_timeout(125)
             return False
         finally:
+            page.remove_listener("popup", on_popup)
             page.remove_listener("framenavigated", on_navigation)
