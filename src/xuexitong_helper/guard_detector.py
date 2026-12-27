@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from datetime import datetime
 from typing import Any, Optional
 
@@ -14,7 +15,7 @@ from .contracts import AuthAlertEvent, AuthAlertKind, SelectorConfig
 _KEYWORDS = {
     AuthAlertKind.FACE_VERIFY: ("人脸识别", "活体检测", "身份核验", "刷脸认证", "拍照验证"),
     AuthAlertKind.CAPTCHA: ("拖动滑块", "请完成安全验证", "输入验证码", "点击图中", "拼图验证"),
-    AuthAlertKind.POPUP_QUIZ: ("课堂测验", "答题继续", "视频弹题"),
+    AuthAlertKind.POPUP_QUIZ: ("答题继续", "视频弹题"),
     AuthAlertKind.SESSION_EXPIRED: ("登录已过期", "请重新登录", "重新认证"),
     AuthAlertKind.UNKNOWN_VERIFY: ("安全认证", "二次验证", "身份认证"),
 }
@@ -27,19 +28,34 @@ _ALERTS = {
 }
 
 
-def _frame_visible(frame: Any, main_frame: Any) -> bool:
-    """A rendered document may be embedded inside a hidden iframe."""
+def is_work_url(url: str) -> bool:
+    lower = url.lower()
+    return any(part in lower for part in (
+        "modules/work", "insertbbs", "/work/", "/homework", "/dohomeworknew", "/bbs", "/exam/",
+    ))
+
+
+def _frame_context(frame: Any, main_frame: Any) -> tuple[bool, bool]:
+    """Check visibility and work context through wrappers, including srcdoc frames."""
+    work = is_work_url(frame.url)
     while frame is not main_frame:
         element = frame.frame_element()
         try:
             if not element.is_visible():
-                return False
+                return False, False
+            if not work:
+                try:
+                    work = is_work_url(element.get_attribute("src") or "")
+                except PlaywrightError:
+                    # A missing source hint must not suppress the other verification checks.
+                    pass
         finally:
             element.dispose()
         frame = frame.parent_frame
         if frame is None:
-            return False
-    return True
+            return False, False
+        work = work or is_work_url(frame.url)
+    return True, work
 
 
 def _has_visible_match(frame: Any, selectors: list[str]) -> bool:
@@ -58,6 +74,20 @@ def _has_visible_match(frame: Any, selectors: list[str]) -> bool:
         return False
 
 
+def _has_popup_quiz(frame: Any, text: str, selectors: list[str]) -> bool:
+    # A generic question block or a chapter title alone doesn't identify a video popup.
+    specific = [selector for selector in selectors if selector.strip() != ".tkTopic"]
+    if any(word in text for word in _KEYWORDS[AuthAlertKind.POPUP_QUIZ]):
+        return True
+    if re.search(r"(?:提示[：:]|请完成|弹出)\s*课堂测验", text) or _has_visible_match(frame, specific):
+        return True
+    if "课堂测验" not in text and not (
+        ".tkTopic" in selectors and _has_visible_match(frame, [".tkTopic"])
+    ):
+        return False
+    return "modules/video" in frame.url.lower() or _has_visible_match(frame, ["video"])
+
+
 class GuardDetector:
     def __init__(self, selectors: Optional[SelectorConfig] = None):
         self.selectors = selectors if selectors is not None else SelectorConfig()
@@ -67,7 +97,6 @@ class GuardDetector:
         groups = {
             AuthAlertKind.FACE_VERIFY: selectors.face_verify_selectors,
             AuthAlertKind.CAPTCHA: selectors.captcha_selectors,
-            AuthAlertKind.POPUP_QUIZ: selectors.popup_quiz_selectors,
             AuthAlertKind.UNKNOWN_VERIFY: selectors.generic_verify_selectors,
         }
         found: set[AuthAlertKind] = set()
@@ -75,7 +104,8 @@ class GuardDetector:
         main = page.main_frame
         for frame in page.frames:
             try:
-                if not _frame_visible(frame, main):
+                visible, work = _frame_context(frame, main)
+                if not visible:
                     continue
                 if any(pattern and pattern in frame.url for pattern in selectors.login_url_patterns):
                     found.add(AuthAlertKind.SESSION_EXPIRED)
@@ -85,7 +115,10 @@ class GuardDetector:
                 for kind, words in _KEYWORDS.items():
                     if kind in found:
                         continue
-                    if any(word in text for word in words) or _has_visible_match(
+                    if kind == AuthAlertKind.POPUP_QUIZ:
+                        if not work and _has_popup_quiz(frame, text, selectors.popup_quiz_selectors):
+                            found.add(kind)
+                    elif any(word in text for word in words) or _has_visible_match(
                         frame, groups.get(kind, [])
                     ):
                         found.add(kind)

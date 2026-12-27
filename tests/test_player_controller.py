@@ -1,12 +1,14 @@
-"""Exercise the synchronous player against a small Playwright DOM double."""
+"""Exercise the synchronous player with DOM doubles and offline document viewers."""
 
+import sys
+from html import escape
 from unittest.mock import Mock
 
 import pytest
-from playwright.sync_api import Error
+from playwright.sync_api import Error, sync_playwright
 
 from xuexitong_helper.contracts import (
-    PlaybackStatus, PlayerControllerProtocol, SelectorConfig, VideoTask,
+    PlaybackStatus, PlayerControllerProtocol, PptCompletionResult, PptTask, SelectorConfig, VideoTask,
 )
 from xuexitong_helper.player_controller import PlayerController
 
@@ -464,3 +466,164 @@ def test_speed_selection_uses_menu_already_opened_by_discovery(player):
     assert player.enforce_speed(frame, 1.5) == (True, 1.5)
     assert option.clicks == menu.clicks == 1
     assert not video.actions
+
+
+def test_ppt_discovery_in_mixed_nested_frames(player):
+    cards = MockFrame()
+
+    def card(url="", finished=False, **attrs):
+        frame = MockFrame(url=url)
+        frame.parent_frame = cards
+        element = Mock()
+        element.get_attribute.side_effect = attrs.get
+        element.evaluate.return_value = finished
+        frame.frame_element = Mock(return_value=element)
+        return frame
+
+    pdf = card("/ananas/modules/pdf/", True, jobid="j1", objectid="o1")
+    ppt = card("/ananas/modules/ppt/?objectId=p%202")
+    data = card(data='{"name":"slides.PPTX","objectId":"o3"}')
+    doc = card("/modules/doc/", objectid="o4")
+    marked = card(**{"class": "ans-insertdoc-online", "data": '{"jobid":"j5"}'})
+    viewer = card()
+    viewer.dom["#viewerContainer"] = [MockLocator()]
+    video = card(data='{"type":".pdf"}')
+    video.dom["video"] = [MockVideo()]
+    work = card("/ananas/modules/work/", data='{"type":".ppt"}')
+    work.dom["#panView"] = [MockLocator()]
+    cards.child_frames = [
+        video, pdf, work, ppt, data, card("/modules/video/", data='{"name":"x.pdf"}'),
+        card("/insertbbs", **{"class": "ans-insertdoc-online"}), doc, marked,
+        card("/modules/ppt/?jobid=j1"), viewer,
+    ]
+    page = MockPage(MockFrame(children=[cards]), cards, video, ppt)
+    expected = [
+        PptTask("j1", pdf, True), PptTask("p 2", ppt, index=1),
+        PptTask("o3", data, index=2, title="slides.PPTX"), PptTask("o4", doc, index=3),
+        PptTask("j5", marked, index=4), PptTask("ppt-5", viewer, index=5),
+    ]
+    assert player.list_ppt_tasks(page) == expected
+    assert player.locate_unfinished_ppt_task(page) == expected[1]
+    assert player.locate_unfinished_ppt_task(page, {"p 2"}) == expected[2]
+    assert player.locate_unfinished_ppt_task(page, {t.task_id for t in expected}) is None
+
+
+def test_ppt_completed_and_detached_viewers(player):
+    frame = MockFrame()
+    frame.evaluate = Mock(side_effect=Error("viewer detached"))
+    page = MockPage(frame)
+    assert player.complete_ppt_task(page, PptTask("done", frame, True)) == PptCompletionResult(True, True)
+    frame.evaluate.assert_not_called()
+    assert player.complete_ppt_task(page, PptTask("gone", frame)) == PptCompletionResult(
+        False, error="viewer detached"
+    )
+
+
+@pytest.fixture(scope="module")
+def browser():
+    with sync_playwright() as playwright:
+        try:
+            instance = playwright.chromium.launch(
+                channel="msedge" if sys.platform == "win32" else None, headless=True
+            )
+        except Error as exc:
+            if "not found" in str(exc) or "doesn't exist" in str(exc):
+                pytest.skip("Offline viewer checks require Edge or Playwright Chromium")
+            raise
+        yield instance
+        instance.close()
+
+
+@pytest.fixture
+def viewer_page(browser):
+    page = browser.new_page(viewport={"width": 1280, "height": 720})
+    yield page
+    page.close()
+
+
+def test_ppt_scroll_and_badges_are_scoped_in_dom_order(player, viewer_page):
+    page = viewer_page
+    content = """
+        <div id="panView" style="overflow:auto;height:300px"><div style="height:1300px"></div></div>
+        <script>
+            window.positions = [];
+            panView.onscroll = () => {
+                positions.push(panView.scrollTop);
+                if (panView.scrollTop === 1000)
+                    frameElement.closest('.ans-attach-ct').classList.add('ans-job-finished');
+            };
+        </script>
+    """
+    page.set_content(f"""
+        <div class="ans-attach-ct" id="second">
+            <div class="ans-attach-ct"><i class="ans-job-finished"></i></div>
+            <iframe jobid="second" data='{{"type":".pdf"}}' srcdoc="{escape(content)}"></iframe>
+        </div>
+    """)
+    page.evaluate("""() => document.body.insertAdjacentHTML('afterbegin',
+        '<div class="ans-attach-ct"><i class="ans-job-finished"></i>' +
+        '<iframe class="ans-insertdoc-online" jobid="first"></iframe></div>')""")
+    tasks = player.list_ppt_tasks(page)
+    assert [(t.task_id, t.completed) for t in tasks] == [("first", True), ("second", False)]
+    pauses = []
+    result = player.complete_ppt_task(page, tasks[1], sleep_fn=pauses.append)
+    assert result == PptCompletionResult(True, True)
+    assert tasks[1].frame.evaluate("Array.from(new Set(positions))") == [240, 480, 720, 960, 1000]
+    assert pauses == [0.15] * 5
+    assert player.locate_unfinished_ppt_task(page) is None
+    assert player.complete_ppt_task(page, tasks[1], max_steps=0) == result
+
+
+def test_ppt_next_button_stops_on_last_page(player, viewer_page):
+    page = viewer_page
+    page.set_content("""
+        <div id="panView"><span id="pageNum">1</span></div>
+        <button class="nextBtn" hidden>hidden</button>
+        <button class="next-page" onclick="if (++pageNum.textContent === 4) this.disabled=true">
+            下一页
+        </button>
+    """)
+    task = player.locate_unfinished_ppt_task(page)
+    result = player.complete_ppt_task(page, task, sleep_fn=lambda _: None, max_steps=3)
+    assert result == PptCompletionResult(True, True, 3)
+    assert page.locator("#pageNum").inner_text() == "4"
+    assert page.locator(".next-page").is_disabled()
+
+
+def test_ppt_unresponsive_page_number_stops_without_claiming_completion(player, viewer_page):
+    page = viewer_page
+    page.set_content('<div class="panView"><input id="pageNumber" value="2"></div>'
+                     '<button class="nextBtn">下一页</button>')
+    task = player.locate_unfinished_ppt_task(page)
+    result = player.complete_ppt_task(page, task, sleep_fn=lambda _: None)
+    assert not result.completed and not result.scrolled_to_bottom and result.error
+
+
+def test_ppt_step_limit_and_delayed_badge(player, viewer_page):
+    page = viewer_page
+    page.set_content('<div class="img-list" style="height:3000px"></div>')
+    task = player.locate_unfinished_ppt_task(page)
+    result = player.complete_ppt_task(page, task, sleep_fn=lambda _: None, max_steps=1)
+    assert not result.completed and not result.scrolled_to_bottom and result.error
+    assert page.evaluate("scrollY") == 576
+    assert player.complete_ppt_task(page, task, sleep_fn=lambda _: None).completed
+    assert page.evaluate("scrollY + innerHeight === document.scrollingElement.scrollHeight")
+
+
+def test_ppt_rechecks_height_after_lazy_loading(player, viewer_page):
+    page = viewer_page
+    page.set_content("""
+        <div id="viewerContainer" style="height:200px;overflow:auto">
+            <div style="height:400px"></div>
+        </div>
+    """)
+    task = player.locate_unfinished_ppt_task(page)
+    positions = []
+
+    def wait_for_images(seconds):
+        positions.append(page.evaluate("viewerContainer.scrollTop"))
+        if len(positions) == 1:
+            page.evaluate("viewerContainer.firstElementChild.style.height = '800px'")
+
+    result = player.complete_ppt_task(page, task, sleep_fn=wait_for_images, max_steps=3)
+    assert result.completed and positions[:3] == [200, 400, 600]
