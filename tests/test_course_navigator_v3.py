@@ -255,3 +255,128 @@ def test_switch_inside_catalog_frame_via_location_change(page):
     unit, = nav.scan_units(page)
     assert nav.navigate_to_unit(page, unit)
     assert frame.url == "https://example.org/lesson"
+
+
+TASK_PAGE = """
+    <title>学习任务</title>
+    <div data-unit-id="shell" data-completed="true">已完成</div>
+    <iframe id="frame_content-rw" srcdoc="
+        <div class='chapter_item' data-completed='true'>作业一</div>
+        <div data-unit-id='hw2' data-completed='true'>作业二</div>"></iframe>
+"""
+
+
+@pytest.mark.parametrize("hidden_chapters", [
+    "",
+    """<iframe hidden id="frame_content-zj" srcdoc="<div class='chapter_item'>1.1</div>"></iframe>""",
+])
+def test_finished_homework_is_not_a_catalog(page, hidden_chapters):
+    page.set_content(TASK_PAGE + hidden_chapters)
+    nav = CourseNavigator()
+    assert nav.is_on_task_tab(page)
+    assert nav.scan_units(page) == []
+    match = nav.find_chapter_page(page)
+    assert not match.found and match.on_task_tab and match.units == []
+    assert (match.page, match.page_url, match.page_title) == (page, page.url, "学习任务")
+    assert match.reason == "当前停留在课程「任务/作业」页，请在 Edge 中点击左侧「章节」进入章节目录页后再按回车扫描"
+
+
+def test_excluded_and_hidden_frame_subtrees_are_ignored(page):
+    page.set_content("""
+        <iframe name="frame_content-zy"></iframe>
+        <iframe id="frame_content-ks" src="https://example.org/studentcourse"></iframe>
+        <iframe style="display:none"></iframe>
+        <iframe name="catalog"></iframe>
+    """)
+    for frame in page.frames[1:4]:
+        frame.set_content("""
+            <div class="chapter_item">误扫</div>
+            <iframe srcdoc="<div class='chapter_item'>嵌套误扫</div>"></iframe>
+        """)
+    page.frame(name="catalog").set_content('<div class="chapter_item">2.1</div>')
+    unit, = CourseNavigator().scan_units(page)
+    assert unit.title == "2.1"
+    assert unit.metadata["frame_index"] == 4
+
+
+def test_excluded_frame_urls(page):
+    paths = ["work/list", "mooc2/work", "exam/list", "exam", "homework", "task", "notice",
+             "bbs", "mooc2-ans/visit/interaction"]
+    page.set_content("".join(f'<iframe src="https://example.org/{path}"></iframe>' for path in paths))
+    for frame in page.frames[1:]:
+        frame.set_content('<div class="chapter_item">误扫</div>')
+    assert CourseNavigator().scan_units(page) == []
+
+
+@pytest.mark.parametrize("sidebar", ['id="coursetree"', 'class="posCatalog_select"'])
+def test_visible_study_sidebar_overrides_active_task_navigation(page, sidebar):
+    page.goto("https://mooc1.chaoxing.com/mycourse/studentstudy")
+    page.set_content(f"""
+        <li dataname="hd" class="curNav">活动</li>
+        <div hidden {sidebar} data-unit-id="real">1.1</div>
+    """)
+    nav = CourseNavigator()
+    assert nav.is_on_task_tab(page)
+    assert nav.scan_units(page) == []
+    page.locator("div").evaluate("node => node.hidden = false")
+    assert not nav.is_on_task_tab(page)
+    assert [u.unit_id for u in nav.scan_units(page)] == ["real"]
+
+
+def test_find_newest_chapters_across_tabs_and_preserve_checkpoint(page):
+    nav = CourseNavigator()
+    home = nav.find_chapter_page(page)
+    assert not home.found and not home.on_task_tab and home.page is None and not home.units
+    assert home.reason == "未在当前 Edge 标签页中检测到课程「章节」目录，请先在 Edge 中打开目标课程并进入「章节」页面"
+    older = page.context.new_page()
+    older.set_content('<div class="chapter_item">旧课程</div>')
+    chapters = page.context.new_page()
+    chapters.goto("https://example.org/course")
+    chapters.set_content("""
+        <title>数学</title>
+        <div class="chapter_item">导航</div>
+        <iframe id="frame_content-rw"></iframe>
+        <iframe src="https://example.org/mycourse/studentcourse"></iframe>
+    """)
+    chapters.frames[2].set_content("""
+        <div data-unit-id="first">1.1 函数</div>
+        <div data-unit-id="next">1.2 极限</div>
+    """)
+    task = page.context.new_page()
+    task.set_content(TASK_PAGE)
+    assert not nav.is_on_task_tab(chapters)
+    match = nav.find_chapter_page(page.context, {"first"})
+    assert match.found and not match.on_task_tab
+    assert (match.page, match.page_url, match.page_title) == (chapters, chapters.url, "数学")
+    assert match.reason == "已定位课程「章节」目录"
+    assert [(u.title, u.completed) for u in match.units] == [("1.1 函数", True), ("1.2 极限", False)]
+    chapters.close()
+    assert nav.find_chapter_page(SimpleNamespace(pages=[task, chapters])).page == task
+
+
+@pytest.mark.parametrize("tab", [
+    '<li dataname="zj"><a onclick="showChapters()">目录</a></li>',
+    '<button onclick="showChapters()">课程章节</button>',
+    '<div onclick="showChapters()"><span>章节目录</span></div>',
+])
+def test_open_switches_from_finished_tasks_and_waits_for_same_url_catalog(page, tab):
+    url = "https://mooc1.chaoxing.com/mooc2-ans/mycourse/stu?courseId=7"
+    html = TASK_PAGE + tab + """
+        <iframe id="frame_content-zj" hidden></iframe>
+        <script>
+        function showChapters() {
+            document.querySelector('#frame_content-rw').hidden = true;
+            const chapters = document.querySelector('#frame_content-zj');
+            chapters.hidden = false;
+            setTimeout(() => {
+                chapters.contentDocument.body.innerHTML = '<div class="chapter_item">1.1 函数</div>';
+            }, 250);
+        }
+        </script>
+    """
+    page.route(url, lambda route: route.fulfill(content_type="text/html; charset=utf-8", body=html))
+    nav = CourseNavigator()
+    assert nav.open_course_chapters(page, CourseInfo("7", "数学", url)) == page
+    assert page.url == url
+    assert page.frames[2].locator(".chapter_item").count() == 1
+    assert [u.title for u in nav.scan_units(page)] == ["1.1 函数"]

@@ -9,7 +9,7 @@ from urllib.parse import parse_qsl, urlsplit
 
 from playwright.sync_api import Error
 
-from .contracts import CourseInfo, SelectorConfig, TaskUnit
+from .contracts import ChapterPageMatch, CourseInfo, SelectorConfig, TaskUnit
 
 
 def parse_chapter_order(title: str, fallback_index: int = 0) -> tuple[int, ...]:
@@ -148,6 +148,15 @@ def _course_url(url: str, *, card: bool = False) -> bool:
 
 
 _NAV_LABELS = {"首页", "章节", "课程", "我的课程", "公告", "更多", "进入课程", "返回", "退出"}
+_NON_CHAPTER_PATHS = (
+    "/work/", "/mooc2/work", "/exam/", "/homework", "/task", "/notice", "/bbs",
+    "visit/interaction",
+)
+
+
+def _non_chapter_url(url: str) -> bool:
+    path = urlsplit(url).path.lower().rstrip("/") + "/"
+    return any(part in path for part in _NON_CHAPTER_PATHS)
 
 
 def _unit_id(row: dict[str, Any], frame_index: int, index: int) -> str:
@@ -242,6 +251,87 @@ class CourseNavigator:
                     courses[key] = CourseInfo(key, title, url)
         return list(courses.values())
 
+    def _visible_frames(self, page: Any) -> Iterator[tuple[int, Any, bool]]:
+        """Keep original _scopes indices so click targets survive frame filtering."""
+        allowed = {page.main_frame}
+        chapter_selector = ", ".join(self.selectors.chapter_frame_selectors)
+        for index, frame in enumerate(_scopes(page)):
+            if not index or frame.parent_frame not in allowed or _non_chapter_url(frame.url):
+                continue
+            try:
+                element = frame.frame_element()
+                try:
+                    if not element.is_visible():
+                        continue
+                    frame_id, name, chapter = element.evaluate(
+                        "(el, css) => [el.id, el.name, !!css && el.matches(css)]",
+                        chapter_selector,
+                    )
+                finally:
+                    element.dispose()
+            except Error:
+                # A tab change can detach an iframe before its owner is inspected.
+                continue
+            if any(value in self.selectors.excluded_frame_ids for value in (frame_id, name)):
+                continue
+            allowed.add(frame)
+            yield index, frame, chapter
+
+    def _catalog_scopes(self, page: Any) -> tuple[list[tuple[int, Any]], bool]:
+        """Return eligible scopes and whether task navigation blocks the catalog."""
+        frames = list(self._visible_frames(page))
+        chapters = [(i, frame) for i, frame, chapter in frames if chapter]
+        if chapters:
+            # Even a still-loading chapter frame takes precedence over the shell.
+            return chapters, False
+
+        scopes = [(0, page)] + [(i, frame) for i, frame, _ in frames]
+        tasks = ", ".join(self.selectors.task_tab_active_selectors)
+        if tasks and any(tab.is_visible() for tab in page.locator(tasks).all()):
+            if not any(scope.locator("#coursetree:visible, .posCatalog_select:visible").count()
+                       for _, scope in scopes):
+                return [], True
+        if _non_chapter_url(page.url):
+            return [], False
+        return scopes, False
+
+    def is_on_task_tab(self, page: Any) -> bool:
+        try:
+            _, on_task_tab = self._catalog_scopes(page)
+            return on_task_tab
+        except Error:
+            return False
+
+    def find_chapter_page(
+        self,
+        context_or_page: Any,
+        completed_ids: Optional[set[str]] = None,
+    ) -> ChapterPageMatch:
+        task_match = None
+        for page in reversed(getattr(context_or_page, "pages", [context_or_page])):
+            try:
+                if page.is_closed():
+                    continue
+                units = self.scan_units(page, completed_ids)
+                if units:
+                    return ChapterPageMatch(
+                        found=True, page=page, page_url=page.url, page_title=page.title(),
+                        units=units, reason="已定位课程「章节」目录",
+                    )
+                if task_match is None and self.is_on_task_tab(page):
+                    task_match = ChapterPageMatch(
+                        found=False, page=page, page_url=page.url, page_title=page.title(),
+                        on_task_tab=True,
+                        reason="当前停留在课程「任务/作业」页，请在 Edge 中点击左侧「章节」进入章节目录页后再按回车扫描",
+                    )
+            except Error:
+                # A tab may close or navigate while the context is being scanned.
+                continue
+        return task_match or ChapterPageMatch(
+            found=False,
+            reason="未在当前 Edge 标签页中检测到课程「章节」目录，请先在 Edge 中打开目标课程并进入「章节」页面",
+        )
+
     def open_course_chapters(self, page: Any, course: CourseInfo) -> Any:
         context = getattr(page, "context", None)
         before = list(getattr(context, "pages", []))
@@ -263,6 +353,8 @@ class CourseNavigator:
                 before.extend(new_pages)
                 clicked = False
             try:
+                # scan_units applies the task-tab guard on every poll, even if the
+                # course URL stays unchanged throughout the switch.
                 if self.scan_units(page):
                     return page
                 if not clicked:
@@ -274,8 +366,9 @@ class CourseNavigator:
         return page
 
     def _click_chapter_tab(self, page: Any) -> bool:
-        for scope in _scopes(page):
-            for selector in self.selectors.chapter_tab_selectors:
+        text_tab = ":is(a, li, button, [role=tab], [role=menuitem], [onclick]):has-text('章节')"
+        for scope in [page, *(frame for _, frame, _ in self._visible_frames(page))]:
+            for selector in [*self.selectors.chapter_tab_selectors, text_tab]:
                 for tab in scope.locator(selector).all():
                     if tab.is_visible():
                         tab.click(timeout=2000)
@@ -303,7 +396,8 @@ class CourseNavigator:
             "clicks": self.selectors.chapter_click_selectors,
         }
         units: dict[str, TaskUnit] = {}
-        for frame_index, scope in enumerate(_scopes(page)):
+        scopes, _ = self._catalog_scopes(page)
+        for frame_index, scope in scopes:
             try:
                 rows = scope.locator(selector).evaluate_all(_READ_CATALOG, badges)
             except Exception:
