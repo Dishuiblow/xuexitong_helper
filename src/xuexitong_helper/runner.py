@@ -10,13 +10,14 @@ from datetime import datetime, timezone
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import Any, Callable, Optional
-from urllib.parse import urlsplit
+from urllib.parse import parse_qsl, urlsplit
 
 from .contracts import (
     AppConfig,
     AuthAlertEvent,
     AuthManagerProtocol,
     BrowserSession,
+    ChapterPageMatch,
     CourseInfo,
     CourseNavigatorProtocol,
     GuardDetectorProtocol,
@@ -143,31 +144,33 @@ class CourseRunner:
             raise _Cancelled
         return answer
 
-    def _prompt_select_course(self, courses: list[CourseInfo]) -> Optional[CourseInfo]:
-        """Return None for a rescan. Keep pasted URLs out of terminal logs."""
-        if courses:
-            self._print("检测到以下课程：")
-            for index, course in enumerate(courses, 1):
-                teacher = f"（{course.teacher}）" if course.teacher else ""
-                self._print(f"  [{index}] {course.title}{teacher}")
-        else:
-            self._print("未检测到课程列表，请先在 Edge 中登录并打开学习通首页/课程页（或直接粘贴课程链接）。")
-        while True:
-            answer = self._answer("请输入课程序号（输入 r 重新扫描，也可直接粘贴课程链接，输入 n 退出）：")
-            if answer.lower() == "r":
-                return None
+    def _on_task_tab(self, page: Any) -> bool:
+        check = getattr(self.navigator, "is_on_task_tab", None)
+        return callable(check) and check(page) is True
+
+    def _find_chapter_page(self, context: Any) -> ChapterPageMatch:
+        find = getattr(self.navigator, "find_chapter_page", None)
+        if callable(find):
+            return find(context)
+
+        # Older navigators can only inspect one page at a time.
+        on_task_tab = False
+        for page in reversed(context.pages):
             try:
-                url = urlsplit(answer)
-                if url.scheme in ("http", "https") and url.hostname and not any(
-                    ch.isspace() for ch in answer
-                ):
-                    return CourseInfo(answer, "指定课程", answer)
-                index = int(answer)
-                if 1 <= index <= len(courses):
-                    return courses[index - 1]
-            except ValueError:
-                pass
-            self._print("请输入有效的课程序号、http(s) 课程链接、r 或 n。")
+                if self._on_task_tab(page):
+                    on_task_tab = True
+                    continue
+                units = self.navigator.scan_units(page, set())
+                if units:
+                    title = getattr(page, "title", "")
+                    return ChapterPageMatch(
+                        found=True, page=page, page_url=page.url,
+                        page_title=title() if callable(title) else title, units=units,
+                    )
+            except Exception:
+                # A closed or navigating tab should not hide another open catalog.
+                continue
+        return ChapterPageMatch(False, on_task_tab=on_task_tab, reason="未找到可读取的章节目录。")
 
     def _prompt_select_speed(self, speeds: list[float]) -> float:
         self._print("本课可用倍速：")
@@ -210,7 +213,7 @@ class CourseRunner:
     def run_interactive(
         self, context: Any, *, max_cycles: Optional[int] = None
     ) -> RunnerState:
-        """Run the course picker with an existing browser context."""
+        """Scan user-opened chapter tabs in an existing browser context."""
         return self._run_interactive(context, max_cycles=max_cycles)
 
     def _run_interactive(
@@ -218,48 +221,64 @@ class CourseRunner:
         attach: Optional[Callable[[], BrowserSession]] = None,
     ) -> RunnerState:
         window = "Edge 窗口保持打开" if self.config.keep_browser_open else "Edge 窗口将关闭"
-        self._print(f"已打开学习通。退出或完成后，{window}。")
+        self._print(f"已打开独立 Edge 窗口。退出或完成后，{window}。")
+        self._print("请登录学习通，进入目标课程，点击左侧「章节」打开章节目录。")
+        prompt = "请在 Edge 中进入目标课程的「章节」页面，准备好后按回车开始扫描（输入 n 退出）："
         try:
-            self._transition(RunnerState.LOGIN_REQUIRED)
-            prompt = "请在 Edge 中登录学习通，已登录请按回车，输入 n 退出："
-            while self._answer(prompt).lower() not in ("", "y", "yes"):
-                self._print("请按回车继续或输入 n 退出。")
-
             while True:
+                self._transition(RunnerState.LOGIN_REQUIRED)
+                while self._answer(prompt).lower() not in ("", "y", "yes", "r"):
+                    self._print("请按回车开始扫描或输入 n 退出。")
                 session = attach() if attach else None
                 try:
-                    active = session.context if session else context
+                    self._transition(RunnerState.SCANNING)
                     try:
-                        courses = self.navigator.list_courses(active)
+                        match = self._find_chapter_page(session.context if session else context)
                     except Exception as exc:
-                        self._print(f"扫描课程失败：{exc}")
-                        courses = []
-                    if not courses and session is not None:
-                        # Login and opening the course list must happen without CDP.
-                        self.auth.disconnect_session(session)
-                        session = None
-                    course = self._prompt_select_course(courses)
-                    if course is None:
+                        self._print(f"扫描章节失败，请重试：{exc}")
                         continue
-                    if attach and session is None:
-                        session = attach()
-                        active = session.context
-                    self._checkpoint = load_checkpoint(self.config.state_file, course.url)
-                    page = active.pages[-1] if active.pages else active.new_page()
-                    page = self._open_catalog(page, course)
-                    result = self._monitor(page, max_cycles, course)
-                    if result != RunnerState.LOGIN_REQUIRED:
-                        return result
+                    if not match.found or not match.units or match.on_task_tab or match.page is None:
+                        self._print(match.reason or "未找到可读取的章节目录。")
+                        if match.on_task_tab:
+                            self._print("当前在「任务/作业」页，请切换到左侧「章节」页再按回车！")
+                        continue
+                    return self._start_course(match, max_cycles)
                 finally:
                     if session is not None:
                         self.auth.disconnect_session(session)
-                self._answer("未能读取章节目录，请在 Edge 中登录后按回车重新扫描，输入 n 退出：")
         except _Cancelled:
             self._print(f"已退出，{window}。")
             self._transition(RunnerState.INIT)
             return self.state
         except Exception as exc:
             return self._fail(str(exc))
+
+    def _start_course(self, match: ChapterPageMatch, max_cycles: Optional[int]) -> RunnerState:
+        url = match.page_url or match.page.url
+        course_id = next(
+            (value for key, value in parse_qsl(urlsplit(url).query) if key.lower() == "courseid"),
+            url,
+        )
+        course = CourseInfo(course_id, match.page_title or "当前课程", url)
+        self._checkpoint = load_checkpoint(self.config.state_file, url)
+        completed = set(self.checkpoint.completed_unit_ids)
+        total = len(match.units)
+        done = sum(unit.completed or unit.unit_id in completed for unit in match.units)
+        self._print(
+            f"已扫描《{course.title}》章节目录：共 {total} 个课时，"
+            f"已完成 {done} 个，未完成 {total - done} 个。"
+        )
+        if total > 0 and done == total:
+            return self._complete(course)
+        return self._monitor(match.page, max_cycles, course, match.units)
+
+    def _complete(self, course: Optional[CourseInfo]) -> RunnerState:
+        self._transition(RunnerState.COMPLETED)
+        self._save()
+        if course:
+            self._print("本课程所有章节均已完成！")
+            self.notifier.notify_info("课程全部完成", f"《{course.title}》已完成所有视频。")
+        return self.state
 
     def run_on_page(self, page: Any, *, max_cycles: Optional[int] = None) -> RunnerState:
         """Bound playback and human-verification polls together when testing."""
@@ -272,20 +291,23 @@ class CourseRunner:
         except Exception as exc:
             return self._fail(str(exc))
 
-    def _open_catalog(self, page: Any, course: CourseInfo) -> Any:
-        opened = self.navigator.open_course_chapters(page, course)
-        return page if opened is None or isinstance(opened, bool) else opened
+    def _scan_chapters(self, page: Any) -> list[TaskUnit]:
+        units = self.navigator.scan_units(page, set(self.checkpoint.completed_unit_ids))
+        return [] if self._on_task_tab(page) else units
 
-    def _scan_next(
-        self, page: Any, reported: Optional[set[str]] = None,
+    def _catalog_error(self) -> RunnerState:
+        window = "并保持 Edge 打开" if self.config.keep_browser_open else ""
+        self._print(f"未能重新定位到课程「章节」目录（可能停留在任务/作业页），已安全停止{window}。")
+        self._transition(RunnerState.ERROR)
+        self._save()
+        return self.state
+
+    def _next_from_units(
+        self, units: list[TaskUnit], reported: set[str],
     ) -> Optional[TaskUnit]:
         completed = set(self.checkpoint.completed_unit_ids)
-        units = self.navigator.scan_units(page, completed)
-        if reported is None:
-            return self.navigator.find_next_unit(units, completed)
-        if units and all(unit.order_key for unit in units):
-            units = sorted(units, key=lambda unit: unit.order_key)
-        completed = completed.union(unit.unit_id for unit in units if unit.completed)
+        units = sorted(units, key=lambda unit: unit.order_key or (math.inf,))
+        completed.update(unit.unit_id for unit in units if unit.completed)
         eligible = [unit for unit in units if unit.has_video]
         next_unit = self.navigator.find_next_unit(eligible, completed)
         skipped = []
@@ -338,6 +360,7 @@ class CourseRunner:
 
     def _monitor(
         self, page: Any, max_cycles: Optional[int], course: Optional[CourseInfo] = None,
+        initial_units: Optional[list[TaskUnit]] = None,
     ) -> RunnerState:
         """Interactive courses use per-frame playback. Legacy page runs use one player."""
         config = self.config
@@ -347,32 +370,42 @@ class CourseRunner:
         unit = None
         pending: Optional[AuthAlertEvent] = None
         cycles = 0
-        in_unit = False
+        catalog_ids = {item.unit_id for item in initial_units or []}
         while max_cycles is None or cycles < max_cycles:
             if unit is None:
                 self._transition(RunnerState.SCANNING)
-                if course is None and getattr(page, "url", None) != config.course_url:
-                    self.navigator.open_course(page, config.course_url)
-                unit = self._scan_next(page, reported if course else None)
-                if unit is None and course and in_unit and course.url:
-                    # The study sidebar may be empty or show only the current chapter.
-                    page = self._open_catalog(page, course)
-                    unit = self._scan_next(page, reported)
+                if course is None:
+                    if getattr(page, "url", None) != config.course_url:
+                        self.navigator.open_course(page, config.course_url)
+                    units = self._scan_chapters(page)
+                    if not units:
+                        return self._catalog_error()
+                    unit = self.navigator.find_next_unit(units, set(self.checkpoint.completed_unit_ids))
+                elif initial_units is not None:
+                    unit = self._next_from_units(initial_units, reported)
+                    initial_units = None
+                else:
+                    units = self._scan_chapters(page)
+                    unit = self._next_from_units(units, reported) if units else None
+                    # An exhausted sidebar may cover only the current chapter.
+                    if unit is None and (not units or not catalog_ids.issubset(u.unit_id for u in units)):
+                        if not course.url:
+                            return self._catalog_error()
+                        # Navigate to the saved URL and select Chapters even if the URL is unchanged.
+                        opened = self.navigator.open_course_chapters(page, course)
+                        if opened is not None and not isinstance(opened, bool):
+                            page = opened
+                        units = self._scan_chapters(page)
+                        if not units:
+                            return self._catalog_error()
+                        catalog_ids = {item.unit_id for item in units}
+                        unit = self._next_from_units(units, reported)
                 if unit is None:
-                    if course and not reported and not self.auth.is_logged_in(page):
-                        # Pasted links can redirect to login before any units are visible.
-                        self._transition(RunnerState.LOGIN_REQUIRED)
-                        return self.state
-                    self._transition(RunnerState.COMPLETED)
-                    self._save()
-                    if course:
-                        self.notifier.notify_info("课程全部完成", f"《{course.title}》已完成所有视频。")
-                    return self.state
+                    return self._complete(course)
                 title = getattr(page, "title", "")
                 course_title = course.title if course else (title() if callable(title) else title)
                 if not self.navigator.navigate_to_unit(page, unit):
                     return self._fail(f"无法打开任务点 {unit.title}")
-                in_unit = True
                 self._checkpoint.last_unit_id = unit.unit_id
                 self._transition(RunnerState.PLAYING)
                 completed_tasks: set[str] = set()
