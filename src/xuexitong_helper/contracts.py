@@ -36,6 +36,14 @@ class AuthAlertKind(str, Enum):
     UNKNOWN_VERIFY = "unknown_verify"
 
 
+class TaskKind(str, Enum):
+    """Supported vs skippable task types inside a course chapter."""
+
+    VIDEO = "video"
+    PPT = "ppt"
+    OTHER = "other"
+
+
 @dataclass
 class AppConfig:
     """Runtime configuration for the playback assistant."""
@@ -184,6 +192,34 @@ class SelectorConfig:
             "iframe",
         ]
     )
+    ppt_iframe_selectors: list[str] = field(
+        default_factory=lambda: [
+            "iframe[src*='ananas/modules/pdf']",
+            "iframe[src*='ananas/modules/ppt']",
+            "iframe[src*='modules/pdf']",
+            "iframe[src*='modules/ppt']",
+            "iframe.ans-insertdoc-online",
+        ]
+    )
+    ppt_scroll_selectors: list[str] = field(
+        default_factory=lambda: [
+            "#panView",
+            ".panView",
+            ".mkeRcdc",
+            ".img-list",
+            ".pdf-viewer",
+            "#viewerContainer",
+        ]
+    )
+    ppt_next_page_selectors: list[str] = field(
+        default_factory=lambda: [
+            ".nextBtn",
+            ".next-page",
+            "button[title*='下一页']",
+            "a[title*='下一页']",
+            "[data-role='ppt-next']",
+        ]
+    )
     play_button_selectors: list[str] = field(
         default_factory=lambda: [
             "button.vjs-big-play-button",
@@ -287,6 +323,27 @@ class VideoTask:
 
 
 @dataclass
+class PptTask:
+    """A single PPT/PDF document task frame within a chapter page."""
+
+    task_id: str
+    frame: Any
+    completed: bool = False
+    index: int = 0
+    title: str = ""
+
+
+@dataclass
+class PptCompletionResult:
+    """Outcome of scrolling/advancing a PPT/PDF viewer to the bottom."""
+
+    completed: bool
+    scrolled_to_bottom: bool = False
+    pages_advanced: int = 0
+    error: Optional[str] = None
+
+
+@dataclass
 class TaskUnit:
     """A single navigable video chapter/unit within a course."""
 
@@ -346,6 +403,7 @@ class RunCheckpoint:
 
     course_url: str
     completed_unit_ids: list[str] = field(default_factory=list)
+    skipped_unit_ids: list[str] = field(default_factory=list)
     last_unit_id: Optional[str] = None
     last_state: str = RunnerState.INIT.value
     updated_at: str = ""
@@ -465,6 +523,23 @@ class PlayerControllerProtocol(Protocol):
         page: Any,
         completed_task_ids: Optional[set[str]] = None,
     ) -> Optional[VideoTask]: ...
+
+    def list_ppt_tasks(self, page: Any) -> list[PptTask]: ...
+
+    def locate_unfinished_ppt_task(
+        self,
+        page: Any,
+        completed_task_ids: Optional[set[str]] = None,
+    ) -> Optional[PptTask]: ...
+
+    def complete_ppt_task(
+        self,
+        page: Any,
+        task: PptTask,
+        *,
+        sleep_fn: Optional[Callable[[float], None]] = None,
+        max_steps: int = 120,
+    ) -> PptCompletionResult: ...
 
     def get_available_speeds(
         self,
