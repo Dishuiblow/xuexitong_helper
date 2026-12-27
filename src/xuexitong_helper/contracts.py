@@ -90,13 +90,45 @@ class SelectorConfig:
             "iframe#frame_content",
         ]
     )
+    course_card_selectors: list[str] = field(
+        default_factory=lambda: [
+            ".course-list .course",
+            ".course-info",
+            "li.course",
+            "[data-course-id]",
+            "a[href*='mycourse/studentcourse']",
+            "a[href*='mooc2-ans/mycourse']",
+            "a[href*='mycourse/stu']",
+        ]
+    )
+    chapter_tab_selectors: list[str] = field(
+        default_factory=lambda: [
+            "li[dataname='zj'] a",
+            "a[title='章节']",
+            "[data-tab='chapters']",
+            "a[href*='studentcourse']",
+        ]
+    )
     chapter_item_selectors: list[str] = field(
         default_factory=lambda: [
             ".posCatalog_select",
+            ".posCatalog_level > div",
+            "li[id^='cur']",
             ".chapter_item",
+            ".catalog_level li",
+            ".chapter_unit .catalog_title",
             ".ncells h4 a",
             ".catalog_level a",
             "[data-unit-id]",
+        ]
+    )
+    chapter_click_selectors: list[str] = field(
+        default_factory=lambda: [
+            ".posCatalog_name",
+            ".catalog_name",
+            "a[href]",
+            "[onclick]",
+            ".chapter_name",
         ]
     )
     unfinished_badge_selectors: list[str] = field(
@@ -104,6 +136,7 @@ class SelectorConfig:
             ".orangeNew",
             ".icon_orange",
             ".jobUnfinishCount",
+            ".catalog_points_wi",
             "[data-completed='false']",
         ]
     )
@@ -204,6 +237,28 @@ def load_selectors(path: Optional[str] = None) -> SelectorConfig:
 
 
 @dataclass
+class CourseInfo:
+    """A selectable course discovered from Chaoxing home or open tabs."""
+
+    course_id: str
+    title: str
+    url: str
+    teacher: str = ""
+    metadata: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
+class VideoTask:
+    """A single video task frame within a chapter page."""
+
+    task_id: str
+    frame: Any
+    completed: bool = False
+    index: int = 0
+    title: str = ""
+
+
+@dataclass
 class TaskUnit:
     """A single navigable video chapter/unit within a course."""
 
@@ -213,6 +268,8 @@ class TaskUnit:
     url: str = ""
     completed: bool = False
     has_video: bool = True
+    order_key: tuple[int, ...] = ()
+    unfinished_count: Optional[int] = None
     metadata: dict[str, Any] = field(default_factory=dict)
 
 
@@ -323,7 +380,11 @@ class AuthManagerProtocol(Protocol):
 
 @runtime_checkable
 class CourseNavigatorProtocol(Protocol):
-    """Discovers unfinished video units and navigates between chapters."""
+    """Discovers courses, scans ordered chapters, and navigates between units."""
+
+    def list_courses(self, context_or_page: Any) -> list[CourseInfo]: ...
+
+    def open_course_chapters(self, page: Any, course: CourseInfo) -> Any: ...
 
     def open_course(self, page: Any, course_url: str) -> None: ...
 
@@ -344,9 +405,23 @@ class CourseNavigatorProtocol(Protocol):
 
 @runtime_checkable
 class PlayerControllerProtocol(Protocol):
-    """Controls real video playback, mute, 2x speed, and stall recovery."""
+    """Controls real video playback, mute, speed selection, multi-video tasks, and stall recovery."""
 
     def locate_video_frame(self, page: Any) -> Optional[Any]: ...
+
+    def list_video_tasks(self, page: Any) -> list[VideoTask]: ...
+
+    def locate_unfinished_video_frame(
+        self,
+        page: Any,
+        completed_task_ids: Optional[set[str]] = None,
+    ) -> Optional[VideoTask]: ...
+
+    def get_available_speeds(
+        self,
+        page: Any,
+        frame: Optional[Any] = None,
+    ) -> list[float]: ...
 
     def find_active_video_session(
         self, context_or_pages: Any
@@ -359,7 +434,17 @@ class PlayerControllerProtocol(Protocol):
         muted: bool = True,
     ) -> PlaybackStatus: ...
 
+    def ensure_video_task_playing(
+        self,
+        page: Any,
+        task: VideoTask,
+        target_speed: float = 2.0,
+        muted: bool = True,
+    ) -> PlaybackStatus: ...
+
     def read_status(self, page: Any) -> PlaybackStatus: ...
+
+    def read_video_task_status(self, page: Any, task: VideoTask) -> PlaybackStatus: ...
 
     def enforce_speed(
         self,
