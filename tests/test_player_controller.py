@@ -5,7 +5,9 @@ from unittest.mock import Mock
 import pytest
 from playwright.sync_api import Error
 
-from xuexitong_helper.contracts import PlaybackStatus, PlayerControllerProtocol, SelectorConfig
+from xuexitong_helper.contracts import (
+    PlaybackStatus, PlayerControllerProtocol, SelectorConfig, VideoTask,
+)
 from xuexitong_helper.player_controller import PlayerController
 
 
@@ -324,3 +326,141 @@ def test_no_video_returns_safe_status_and_no_recovery(player):
     assert player.read_status(page).error == "video_frame_not_found"
     assert not player.recover_if_stalled(page, status, 30, 25)
     assert player.enforce_speed(page.main_frame) == (False, 1.0)
+
+
+def video_card(parent, video, *, finished=False, url="/ananas/modules/video/", **attrs):
+    frame = MockFrame(video, url=url)
+    frame.parent_frame = parent
+    iframe = Mock()
+    iframe.get_attribute.side_effect = attrs.get
+    iframe.evaluate.return_value = finished
+    frame.frame_element = Mock(return_value=iframe)
+    return frame
+
+
+def test_nested_tasks_are_ordered_unique_and_scoped_to_their_own_card(player):
+    cards = MockFrame()
+    cards.dom[".ans-job-finished"] = [MockLocator()]
+    first = video_card(cards, MockVideo(), finished=True, objectid="a", jobid="other", title="甲")
+    second = video_card(cards, MockVideo(), data='{"jobid":"b","name":"乙"}')
+    cards.child_frames = [first, second]
+    page = MockPage(MockFrame(children=[cards]), cards, first)
+    assert player.list_video_tasks(page) == [
+        VideoTask("a", first, True, 0, "甲"), VideoTask("b", second, False, 1, "乙"),
+    ]
+    assert player.locate_unfinished_video_frame(page).frame is second
+    assert player.locate_video_frame(page) is second
+    second.dom["video"][0].state["ended"] = True
+    assert player.list_video_tasks(page)[1].completed
+    assert player.locate_unfinished_video_frame(page) is None
+    assert player.locate_video_frame(page) is first
+
+
+def test_session_completion_skips_first_even_before_badge_refresh(player):
+    main = MockFrame()
+    first = video_card(main, MockVideo(), jobid="task_1")
+    second = video_card(main, MockVideo(), data='{"objectId":"task_2"}')
+    page = MockPage(main, first, second)
+    task = player.locate_unfinished_video_frame(page)
+    assert task.frame is first and task.task_id == "task_1"
+    done = {task.task_id}
+    assert player.locate_unfinished_video_frame(page, done) == VideoTask("task_2", second, index=1)
+    assert player.locate_unfinished_video_frame(page, done | {"task_2"}) is None
+
+
+def test_nested_card_precedes_later_sibling_in_frame_tree(player):
+    first = MockFrame(MockVideo())
+    second = MockFrame(MockVideo())
+    main = MockFrame(children=[MockFrame(children=[first]), second])
+    page = MockPage(main)
+    assert [task.frame for task in player.list_video_tasks(page)] == [first, second]
+    assert player.locate_video_frame(page) is first
+
+
+def test_missing_video_and_fallback_task_ids(player):
+    loading = MockFrame(url="/ananas/modules/video/")
+    assert player.list_video_tasks(MockPage(loading)) == []
+    assert player.locate_unfinished_video_frame(MockPage(loading)) is None
+    first = video_card(loading, MockVideo(), url="/video?objectId=abc%201", data="invalid")
+    second = MockFrame(MockVideo())
+    assert player.list_video_tasks(MockPage(loading, first, second)) == [
+        VideoTask("abc 1", first), VideoTask("video-1", second, index=1),
+    ]
+
+
+def test_task_control_and_status_stay_on_requested_frame(player):
+    main = MockFrame()
+    other = MockVideo()
+    first = video_card(main, other, jobid="a")
+    video = MockVideo(currentTime=32, muted=True)
+    second = video_card(main, video, jobid="b")
+    page = MockPage(main, first, second)
+    task = VideoTask("b", second, index=1)
+    expected = PlaybackStatus(True, False, 32, 90, 1.5, False, True)
+    assert player.ensure_video_task_playing(page, task, 1.5, False) == expected
+    assert video.actions == ["mute", "play", "rate"]
+    assert not other.actions
+    first.frame_element.return_value.evaluate.return_value = True
+    assert player.read_video_task_status(page, task) == expected
+    second.frame_element.return_value.evaluate.return_value = True
+    status = player.read_video_task_status(page, task)
+    assert status.ended and not status.is_playing
+    assert player.ensure_video_task_playing(page, task, 1.5) == status
+    assert video.actions == ["mute", "play", "rate"]
+
+
+def test_task_does_not_finish_early_or_switch_to_another_frame(player):
+    first = MockFrame(MockVideo())
+    second = MockFrame(MockVideo(currentTime=89))
+    page = MockPage(first, second)
+    task = VideoTask("b", second)
+    assert not player.read_video_task_status(page, task).ended
+    second.dom["video"] = []
+    assert player.read_video_task_status(page, task).error == "video_not_found"
+    assert player.ensure_video_task_playing(page, task).error == "video_not_found"
+    assert not first.dom["video"][0].actions
+
+
+@pytest.mark.parametrize("labels, expected", [
+    (["1.5倍速", "1x", "1.25x", "1X", "0.4x", "2.5×", "12x"], [1.0, 1.25, 1.5]),
+    (["2.0×", "1.5x", "1x"], [1.0, 1.5, 2.0]),
+    (["1倍"], [1.0]),
+    (["倍速", "2.5x"], [1.0, 1.25, 1.5, 2.0]),
+    ([], [1.0, 1.25, 1.5, 2.0]),
+])
+def test_available_speeds_from_course_menu(player, labels, expected):
+    frame = MockFrame(MockVideo())
+    frame.dom[".vjs-playback-rate .vjs-menu-item"] = [MockLocator(label) for label in labels]
+    assert player.get_available_speeds(MockPage(frame)) == expected
+
+
+def test_available_speeds_opens_only_the_requested_menu_and_reads_attributes(player):
+    first = MockFrame(MockVideo())
+    first.dom["[data-speed]"] = [MockLocator("2x")]
+    frame = MockFrame(MockVideo())
+    page = MockPage(first, frame)
+
+    def expand():
+        frame.dom["[data-speed]"] = [MockLocator(**{"data-speed": "1.5"})]
+        frame.dom["button[data-rate]"] = [MockLocator("正常", **{"data-rate": "1"})]
+
+    menu = MockLocator(on_click=expand)
+    frame.dom[".vjs-playback-rate"] = [menu]
+    assert player.get_available_speeds(page, frame) == [1.0, 1.5]
+    assert player.get_available_speeds(page, frame) == [1.0, 1.5]
+    assert menu.clicks == 1
+    assert not frame.dom["video"][0].actions
+
+
+def test_speed_selection_uses_menu_already_opened_by_discovery(player):
+    video = MockVideo()
+    video.locked = True
+    frame = MockFrame(video)
+    option = MockLocator("1.5x", visible=False, on_click=lambda: video.state.update(playbackRate=1.5))
+    menu = MockLocator(on_click=lambda: setattr(option, "visible", not option.visible))
+    frame.dom[".vjs-playback-rate"] = [menu]
+    frame.dom[".vjs-playback-rate .vjs-menu-item"] = [option, MockLocator("2x", disabled="")]
+    assert player.get_available_speeds(MockPage(frame)) == [1.5]
+    assert player.enforce_speed(frame, 1.5) == (True, 1.5)
+    assert option.clicks == menu.clicks == 1
+    assert not video.actions
