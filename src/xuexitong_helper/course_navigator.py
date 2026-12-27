@@ -1,49 +1,115 @@
-"""Read the course catalog in DOM order and follow ordinary links or clicks."""
+"""Discover courses and follow chapter links or sidebar actions in Playwright."""
 
 from __future__ import annotations
 
 import re
 from hashlib import sha256
 from typing import Any, Iterator, Optional
-from urllib.parse import urlsplit
+from urllib.parse import parse_qsl, urlsplit
 
-from .contracts import SelectorConfig, TaskUnit
+from playwright.sync_api import Error
+
+from .contracts import CourseInfo, SelectorConfig, TaskUnit
+
+
+def parse_chapter_order(title: str, fallback_index: int = 0) -> tuple[int, ...]:
+    """Only parse a leading number, so dates in an unnumbered title don't sort it."""
+    prefix = re.match(r"\s*((?:第\s*\d+\s*[章节讲课]\s*)+|\d+(?:\s*[.．-]\s*\d+)*)", title)
+    if not prefix:
+        return (10**9, fallback_index)
+    return tuple(map(int, re.findall(r"\d+", prefix[1])))
+
+
+_READ_COURSES = r"""
+cards => cards.map(card => {
+    const find = selector => card.matches(selector) ? card : card.querySelector(selector);
+    const name = find('.course-name') || find('span[title]') || find('h3') || find('a[title]');
+    const teacher = find('.line2, .teacher');
+    const title = name?.title?.trim() || name?.textContent.trim() || card.title?.trim() ||
+        card.textContent.replace(teacher?.textContent || '', '').trim();
+    const urls = [];
+    const add = value => {
+        if (!value || value.startsWith('#')) return;
+        try { urls.push(new URL(value, card.baseURI).href); } catch { /* malformed */ }
+    };
+    let clickable = false;
+    for (const node of [card, ...card.querySelectorAll('[href], [onclick]')]) {
+        const href = node.getAttribute('href')?.trim() || '';
+        const script = node.getAttribute('onclick') || (/^javascript:/i.test(href) ? href : '');
+        if (!/^javascript:/i.test(href)) add(href);
+        // Extract quoted URL literals only. Never evaluate arbitrary handlers.
+        for (const match of script.matchAll(/(['"])([^'"]+)\1/g)) {
+            if (match[2].includes('/') || /[?&]courseid=/i.test(match[2])) add(match[2]);
+        }
+        if (script && !/^(javascript:)?\s*(void\s*\(0\)|return false)?;?$/i.test(script))
+            clickable = true;
+    }
+    return {title, urls, clickable, teacher: teacher?.textContent.trim() || teacher?.title || '',
+            id: find('[data-course-id]')?.dataset.courseId?.trim() || ''};
+})
+"""
 
 
 # Read a frame in one trip. A CSS union returns a node once, in document order,
 # even when several chapter selectors match it.
 _READ_CATALOG = r"""
-(items, {finished, unfinished}) => {
-  const links = new Set();
+(items, {finished, unfinished, clicks}) => {
+  const covered = new Set();
   return items.map(item => {
-    // A catalog row and its anchor can both match. Keep the outer row for
-    // sibling badges but click the actual anchor when it owns the action.
-    if (links.has(item)) return null;
+    if (covered.has(item)) return null;
+    // Descendant units must not lend their links or badges to a chapter header.
+    const nested = '.posCatalog_select, .chapter_item, li[id^="cur"], [data-unit-id]';
+    const children = item.querySelectorAll(nested);
+    if (children.length) {
+        const own = item.cloneNode(true);
+        own.querySelectorAll(nested).forEach(node => node.remove());
+        const markers = ['a[href]', '[onclick]', '.catalog_jindu', finished, unfinished]
+            .filter(Boolean).join(',');
+        if (!own.matches(markers) && !own.querySelector(markers)) return null;
+        if (children.length === 1) covered.add(children[0]);
+    }
     const link = item.matches('a') ? item : item.querySelector('a');
-    if (link) links.add(link);
-    const attr = name => item.getAttribute(name) || link?.getAttribute(name) || '';
+    if (link) covered.add(link);
+    const clickSelector = clicks.find(selector => item.querySelector(selector)) ||
+        (link && link !== item ? 'a' : '');
+    const target = clickSelector ? item.querySelector(clickSelector) : null;
+    if (target) covered.add(target);
+    const attr = name => item.getAttribute(name) || target?.getAttribute(name) ||
+        link?.getAttribute(name) || children[0]?.getAttribute(name) || '';
     const has = selector => !!selector && (item.matches(selector) || !!item.querySelector(selector));
+    let count = null;
+    for (const badge of item.querySelectorAll('.orangeNew, .jobUnfinishCount')) {
+        const digits = badge.textContent.match(/\d+/);
+        if (digits) { count = Number(digits[0]); break; }
+    }
     const chapter = item.closest('[data-chapter-title], .chapter, .catalog_level, .ncells');
     const chapterTitle = chapter?.getAttribute('data-chapter-title') ||
         chapter?.querySelector('.chapter-title, .chapter_title, h2, h3')?.textContent || '';
     const href = attr('href').trim();
     const video = attr('data-has-video') || attr('data-video');
     const type = attr('data-type') || attr('data-task-type');
-    const title = attr('data-title') || attr('title') ||
-        item.querySelector('.title, .chapter_name, .posCatalog_name')?.textContent ||
-        link?.textContent || item.textContent;
+    const name = item.querySelector('.title, .chapter_name, .posCatalog_name, .catalog_name');
+    let title = attr('data-title') || name?.title || attr('title') || name?.textContent;
+    if (!title) {
+        const label = (link || item).cloneNode(true);
+        const badges = [finished, unfinished, '.catalog_jindu'].filter(Boolean).join(',');
+        label.querySelectorAll(badges).forEach(node => node.remove());
+        title = label.textContent;
+    }
     let url = '';
     if (href && !href.startsWith('#') && !/^javascript:/i.test(href)) {
         try { url = new URL(href, item.baseURI).href; } catch { /* use click */ }
     }
     return {
-        id: attr('data-unit-id') || attr('id'),
+        id: attr('data-unit-id') || attr('id') || item.closest('li[id^="cur"]')?.id || '',
         title: title.trim(),
         chapter: chapterTitle.trim(),
         href: url,
-        clickLink: !!link && item !== link && !item.hasAttribute('onclick'),
-        onclick: attr('onclick') || (/^javascript:/i.test(href) ? href : ''),
-        completed: has(finished) && !has(unfinished),
+        clickSelector,
+        onclick: attr('onclick') || item.querySelector('[onclick]')?.getAttribute('onclick') ||
+            (/^javascript:/i.test(href) ? href : ''),
+        count,
+        completed: count !== null ? count === 0 : has(finished) && !has(unfinished),
         video: video ? !/^(false|0|no)$/i.test(video) :
             !/^(quiz|exam|homework|document|pdf|text|audio|reading)$/i.test(type)
     };
@@ -55,9 +121,33 @@ _READ_CATALOG = r"""
 def _http_url(url: str) -> bool:
     try:
         parsed = urlsplit(url)
-        return parsed.scheme in ("http", "https") and bool(parsed.hostname)
+        return (parsed.scheme in ("http", "https") and bool(parsed.hostname)
+                and not re.search(r"\s", parsed.netloc) and parsed.port != 0)
     except ValueError:
         return False
+
+
+def _course_id(url: str, data_id: str = "") -> str:
+    for key, value in parse_qsl(urlsplit(url).query):
+        if key.lower() == "courseid" and value.strip():
+            return value.strip()
+    return data_id or sha256(url.encode()).hexdigest()[:16]
+
+
+def _course_url(url: str, *, card: bool = False) -> bool:
+    if not _http_url(url):
+        return False
+    parsed = urlsplit(url)
+    if re.search(r"/(?:mycourse/(?:studentcourse|studentstudy|stu)|mooc2-ans/mycourse)\b",
+                 parsed.path, re.I):
+        return True
+    return card and (
+        bool(re.search(r"/course/\w+", parsed.path, re.I))
+        or any(key.lower() == "courseid" for key, _ in parse_qsl(parsed.query))
+    )
+
+
+_NAV_LABELS = {"首页", "章节", "课程", "我的课程", "公告", "更多", "进入课程", "返回", "退出"}
 
 
 def _unit_id(row: dict[str, Any], frame_index: int, index: int) -> str:
@@ -71,7 +161,7 @@ def _unit_id(row: dict[str, Any], frame_index: int, index: int) -> str:
         args = match[1].strip()
         if re.fullmatch(r"""(['"])[^'"]+\1""", args):
             return args[1:-1]
-        if args:
+        if args and args not in {"this", "event"}:
             return args
     key = f"{frame_index}:{index}:{row['chapter']}:{row['title']}"
     return "unit-" + sha256(key.encode()).hexdigest()[:16]
@@ -79,14 +169,118 @@ def _unit_id(row: dict[str, Any], frame_index: int, index: int) -> str:
 
 def _scopes(page: Any) -> Iterator[Any]:
     yield page
-    for frame in page.frames:
-        if frame != page.main_frame:
+    for frame in getattr(page, "frames", []):
+        if frame != page.main_frame and not frame.is_detached():
             yield frame
+
+
+def _location(scope: Any, frame_index: int, selector: str, index: int) -> dict[str, Any]:
+    return {
+        "frame_index": frame_index, "frame_url": scope.url,
+        "frame_name": scope.name if frame_index else "",
+        "selector": selector, "index": index,
+    }
+
+
+def _locate(page: Any, metadata: dict[str, Any]) -> tuple[Any, Any]:
+    scopes = list(_scopes(page))
+    index = metadata["frame_index"]
+    if index:
+        # An unrelated iframe can disappear between reading a card and clicking it.
+        matches = [frame for frame in scopes[1:]
+                   if frame.name == metadata["frame_name"] and frame.url == metadata["frame_url"]]
+        scope = matches[0] if len(matches) == 1 else scopes[index]
+    else:
+        scope = page
+    return scope, scope.locator(metadata["selector"]).nth(metadata["index"])
 
 
 class CourseNavigator:
     def __init__(self, selectors: Optional[SelectorConfig] = None):
         self.selectors = selectors or SelectorConfig()
+
+    def list_courses(self, context_or_page: Any) -> list[CourseInfo]:
+        pages = [p for p in getattr(context_or_page, "pages", [context_or_page])
+                 if not p.is_closed()]
+        selector = ", ".join(self.selectors.course_card_selectors)
+        courses: dict[str, CourseInfo] = {}
+        seen_urls: set[str] = set()
+        for page in pages:
+            for frame_index, scope in enumerate(_scopes(page)):
+                if not selector:
+                    break
+                try:
+                    cards = scope.locator(selector).evaluate_all(_READ_COURSES)
+                except Error:
+                    # The home screen can replace the interaction frame while loading.
+                    continue
+                for index, card in enumerate(cards):
+                    title = card["title"]
+                    if not title or title in _NAV_LABELS:
+                        continue
+                    url = next((u for u in card["urls"] if _course_url(u, card=True)), "")
+                    if not url and not (card["id"] and card["clickable"] and not card["urls"]):
+                        continue
+                    key = _course_id(url, card["id"])
+                    if key in courses or url in seen_urls:
+                        continue
+                    if url:
+                        seen_urls.add(url)
+                    metadata = _location(scope, frame_index, selector, index)
+                    metadata["page_url"] = page.url
+                    courses[key] = CourseInfo(key, title, url, card["teacher"], metadata)
+
+        # Prefer the full card (including teacher) even if a study tab was opened first.
+        for page in pages:
+            url = page.url
+            if _course_url(url) and url not in seen_urls and not page.is_closed():
+                key = _course_id(url)
+                if key in courses:
+                    continue
+                title = page.title().strip()
+                if title and title not in _NAV_LABELS:
+                    courses[key] = CourseInfo(key, title, url)
+        return list(courses.values())
+
+    def open_course_chapters(self, page: Any, course: CourseInfo) -> Any:
+        context = getattr(page, "context", None)
+        before = list(getattr(context, "pages", []))
+        if _http_url(course.url):
+            self.open_course(page, course.url)
+        elif "selector" in course.metadata:
+            page = next((p for p in before if p.url == course.metadata["page_url"]), page)
+            _, card = _locate(page, course.metadata)
+            if not card.get_attribute("onclick") and not card.get_attribute("href"):
+                card = card.locator("[onclick], a[href^='javascript:']").first
+            card.click(timeout=5000)
+
+        # A card or the chapter tab can open a popup asynchronously.
+        clicked = False
+        for _ in range(16):
+            new_pages = [p for p in getattr(context, "pages", []) if p not in before]
+            if new_pages:
+                page = new_pages[-1]
+                before.extend(new_pages)
+                clicked = False
+            try:
+                if self.scan_units(page):
+                    return page
+                if not clicked:
+                    clicked = self._click_chapter_tab(page)
+            except Error:
+                # Navigation may destroy the execution context between probes.
+                pass
+            page.wait_for_timeout(125)
+        return page
+
+    def _click_chapter_tab(self, page: Any) -> bool:
+        for scope in _scopes(page):
+            for selector in self.selectors.chapter_tab_selectors:
+                for tab in scope.locator(selector).all():
+                    if tab.is_visible():
+                        tab.click(timeout=2000)
+                        return True
+        return False
 
     def open_course(self, page: Any, course_url: str) -> None:
         try:
@@ -106,6 +300,7 @@ class CourseNavigator:
         badges = {
             "finished": ", ".join(self.selectors.finished_badge_selectors),
             "unfinished": ", ".join(self.selectors.unfinished_badge_selectors),
+            "clicks": self.selectors.chapter_click_selectors,
         }
         units: dict[str, TaskUnit] = {}
         for frame_index, scope in enumerate(_scopes(page)):
@@ -121,18 +316,19 @@ class CourseNavigator:
                 unit_id = _unit_id(row, frame_index, index)
                 if unit_id in units:
                     continue
+                title = row["title"] or unit_id
                 units[unit_id] = TaskUnit(
                     unit_id=unit_id,
-                    title=row["title"] or unit_id,
+                    title=title,
                     chapter_title=row["chapter"],
                     url=row["href"] if _http_url(row["href"]) else "",
                     completed=unit_id in checkpoint or row["completed"],
                     has_video=row["video"],
+                    order_key=parse_chapter_order(title, len(units)),
+                    unfinished_count=row["count"],
                     metadata={
-                        "frame_index": frame_index,
-                        "selector": selector,
-                        "index": index,
-                        "click_link": row["clickLink"],
+                        **_location(scope, frame_index, selector, index),
+                        "click_selector": row["clickSelector"],
                     },
                 )
         return list(units.values())
@@ -143,10 +339,9 @@ class CourseNavigator:
         completed_ids: Optional[set[str]] = None,
     ) -> Optional[TaskUnit]:
         checkpoint = completed_ids or set()
-        for unit in units:
-            if not unit.completed and unit.has_video and unit.unit_id not in checkpoint:
-                return unit
-        return None
+        eligible = ((unit.order_key or (10**9, i), i, unit) for i, unit in enumerate(units)
+                    if not unit.completed and unit.has_video and unit.unit_id not in checkpoint)
+        return min(eligible, default=((), -1, None))[2]
 
     def navigate_to_unit(self, page: Any, unit: TaskUnit) -> bool:
         try:
@@ -162,12 +357,47 @@ class CourseNavigator:
                 if len(matches) != 1:
                     return False
                 target = matches[0]
-            metadata = target.metadata
-            scope = list(_scopes(page))[metadata["frame_index"]]
-            item = scope.locator(metadata["selector"]).nth(metadata["index"])
-            if metadata["click_link"]:
-                item = item.locator("a").first
-            item.click(timeout=5000)
-            return True
+            scope, row = _locate(page, target.metadata)
+            selector = target.metadata.get("click_selector")
+            action = row.locator(selector).first if selector else row
+            return self._click_unit(page, scope, row, action, target.unit_id)
         except Exception:
             return False
+
+    @staticmethod
+    def _click_unit(page: Any, scope: Any, row: Any, action: Any, unit_id: str) -> bool:
+        # AJAX can leave the top URL unchanged and reload the same iframe URL.
+        state = r"""([row], id) => {
+            if (!row) return {};
+            const active = '.active, .current, .selected, .cur, .on, .posCatalog_active, ' +
+                '[aria-selected="true"], [aria-current="true"], [aria-current="page"]';
+            return {selected: row.matches(active) || !!row.querySelector(active) ||
+                    document.body.dataset.selected === id, text: row.textContent};
+        }"""
+        before = row.evaluate_all(state, unit_id) if hasattr(row, "evaluate_all") else None
+        if not isinstance(before, dict):
+            action.click(timeout=5000)
+            return True
+        url = page.url
+        navigated = []
+        on_navigation = navigated.append
+        page.on("framenavigated", on_navigation)
+        try:
+            action.click(timeout=5000)
+            for _ in range(12):
+                if page.url != url or any(
+                    f in (scope, page.main_frame) or f.name == "iframe" or "video" in f.url
+                    for f in navigated
+                ):
+                    return True
+                try:
+                    after = row.evaluate_all(state, unit_id)
+                except Error:
+                    # A navigation event can arrive during the DOM probe.
+                    after = {}
+                if after.get("selected") or (after and after["text"] != before.get("text")):
+                    return True
+                page.wait_for_timeout(125)
+            return False
+        finally:
+            page.remove_listener("framenavigated", on_navigation)
