@@ -270,7 +270,7 @@ class RunCheckpoint:
 class BrowserSession:
     """Browser connection wrapper supporting detached keep-open Edge sessions."""
 
-    context: Any
+    context: Optional[Any] = None
     browser: Optional[Any] = None
     process: Optional[Any] = None
     cdp_url: Optional[str] = None
@@ -296,6 +296,12 @@ class AuthManagerProtocol(Protocol):
     """Manages persistent browser profile, detached CDP Edge, and manual login."""
 
     def launch_context(self, playwright: Any, config: AppConfig) -> Any: ...
+
+    def start_detached_browser(self, config: AppConfig) -> BrowserSession: ...
+
+    def attach_detached_session(
+        self, playwright: Any, session: BrowserSession
+    ) -> BrowserSession: ...
 
     def launch_detached_session(
         self, playwright: Any, config: AppConfig
