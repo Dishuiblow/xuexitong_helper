@@ -29,7 +29,10 @@ def build_parser() -> argparse.ArgumentParser:
     defaults = AppConfig()
     parser = argparse.ArgumentParser(
         prog="xuexitong-helper",
-        description="学习通命令行选课、选择可用倍速，从最小编号的未看课时开始连续自动播放，遇到认证时提醒人工处理。",
+        description=(
+            "在 Edge 中进入学习通课程的「章节」页后按回车扫描，选择可用倍速，"
+            "从最小编号的未看课时开始连续自动播放，遇到认证时提醒人工处理。"
+        ),
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
     parser.add_argument("--course-url", default=defaults.course_url, help="课程目录网址")

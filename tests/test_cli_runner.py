@@ -17,6 +17,7 @@ from xuexitong_helper.contracts import (
     AuthAlertKind,
     AuthManagerProtocol,
     BrowserSession,
+    ChapterPageMatch,
     CourseInfo,
     CourseNavigatorProtocol,
     GuardDetectorProtocol,
@@ -49,6 +50,7 @@ def runner(tmp_path):
     auth = create_autospec(AuthManagerProtocol, instance=True)
     auth.ensure_logged_in.return_value = True
     nav = create_autospec(CourseNavigatorProtocol, instance=True)
+    nav.is_on_task_tab.return_value = False
     nav.scan_units.return_value = [FIRST]
     nav.find_next_unit.side_effect = lambda units, ids: next(
         (unit for unit in units if unit.unit_id not in ids), None
@@ -367,10 +369,8 @@ def test_cli_wiring(monkeypatch, tmp_path, notifier_factory, outcome, code, caps
         assert factory.call_args.kwargs["selectors"].captcha_selectors == ["#custom"]
 
 
-COURSES = [
-    CourseInfo("a", "数学", "https://example.org/a", "王老师"),
-    CourseInfo("b", "物理", "https://example.org/b", "李老师"),
-]
+COURSE = CourseInfo("42", "数学", "https://example.org/mooc2-ans/mycourse/stu?courseId=42")
+PROMPT = "请在 Edge 中进入目标课程的「章节」页面，准备好后按回车开始扫描（输入 n 退出）："
 VIDEO = VideoTask("v1", "frame1", title="视频一")
 OTHER = VideoTask("v2", "frame2", title="视频二")
 
@@ -380,7 +380,10 @@ def interactive(runner, page):
     session = BrowserSession(context=Mock(pages=[page]), detached=True)
     runner.auth.start_detached_browser.return_value = session
     runner.auth.attach_detached_session.return_value = session
-    runner.navigator.list_courses.return_value = COURSES
+    page.url = COURSE.url
+    runner.navigator.find_chapter_page.return_value = ChapterPageMatch(
+        True, page, COURSE.url, COURSE.title, [FIRST]
+    )
 
     def open_chapters(active, course):
         active.url = course.url
@@ -416,66 +419,108 @@ def test_native_cancel_never_attaches(runner, answer):
     assert "Edge 窗口保持打开" in output(runner)
 
 
-@pytest.mark.parametrize("courses", [[], RuntimeError("tab closed"), COURSES])
-def test_rescan_detaches_and_reuses_browser(interactive, page, courses):
+@pytest.mark.parametrize("miss,reason", [
+    (ChapterPageMatch(False, on_task_tab=True, reason="仅找到我的学习任务"), "仅找到我的学习任务"),
+    (ChapterPageMatch(True, reason="目录尚未加载"), "目录尚未加载"),
+    (RuntimeError("tab closed"), "tab closed"),
+])
+def test_rescan_detaches_and_reuses_browser(interactive, page, miss, reason):
     runner = interactive
     session = runner.auth.start_detached_browser.return_value
-    second = BrowserSession(context=Mock(pages=[page]), detached=True)
+    second = BrowserSession(context=Mock(pages=[page, object()]), detached=True)
     runner.auth.attach_detached_session.side_effect = [session, second]
-    runner.navigator.list_courses.side_effect = [courses, COURSES]
-    runner._input.side_effect = ["", "r", "0", "2", ""]
+    find = runner.navigator.find_chapter_page
+    find.side_effect = [miss, find.return_value]
+    runner._input.side_effect = ["", "", ""]
     events = Mock()
     events.attach_mock(runner.auth.start_detached_browser, "start")
     events.attach_mock(runner._input, "prompt")
     events.attach_mock(runner.auth.attach_detached_session, "attach")
-    events.attach_mock(runner.navigator.list_courses, "scan")
+    events.attach_mock(find, "scan")
     events.attach_mock(runner.auth.disconnect_session, "disconnect")
+    events.attach_mock(runner.player.ensure_video_task_playing, "play")
+    events.attach_mock(runner.notifier.notify_info, "notify")
     assert runner.run(nullcontext) is RunnerState.COMPLETED
-    retry = [call.disconnect(session), call.prompt(ANY)]
-    if courses == COURSES:
-        retry.reverse()
-    else:
-        assert "未检测到课程列表" in output(runner)
     assert events.method_calls == [
-        call.start(runner.config), call.prompt(ANY), call.attach(None, session),
-        call.scan(session.context), *retry, call.attach(None, session), call.scan(second.context),
-        call.prompt(ANY), call.prompt(ANY), call.prompt(ANY), call.disconnect(second),
+        call.start(runner.config), call.prompt(PROMPT), call.attach(None, session),
+        call.scan(session.context), call.disconnect(session), call.prompt(PROMPT),
+        call.attach(None, session), call.scan(second.context), call.prompt(ANY),
+        call.play(page, VIDEO, target_speed=1.5, muted=True),
+        call.notify("课程全部完成", ANY), call.disconnect(second),
     ]
-    assert "[1] 数学（王老师）" in output(runner) and "[2] 物理（李老师）" in output(runner)
-    assert runner.navigator.open_course_chapters.call_args_list[0] == call(page, COURSES[1])
-    assert runner.checkpoint.course_url == COURSES[1].url
+    log = output(runner)
+    assert log.index(reason) < log.index("已扫描《数学》")
+    if isinstance(miss, ChapterPageMatch) and miss.on_task_tab:
+        assert "当前在「任务/作业」页，请切换到左侧「章节」页再按回车" in log
+    runner.navigator.list_courses.assert_not_called()
+    runner.navigator.open_course_chapters.assert_not_called()
+    runner.navigator.navigate_to_unit.assert_called_once_with(page, FIRST)
+    assert runner.checkpoint.course_url == COURSE.url
     session.context.close.assert_not_called()
     second.context.close.assert_not_called()
 
 
-@pytest.mark.parametrize("courses", [[], COURSES])
-def test_paste_url_loads_course_checkpoint(interactive, page, courses):
-    runner = interactive
-    url = "https://example.org/Course?courseId=ABC"
-    save_checkpoint(runner.config.state_file, RunCheckpoint(url, [FIRST.unit_id]))
-    runner.navigator.list_courses.return_value = courses
-    runner.navigator.scan_units.return_value = [FIRST, SECOND]
-    runner._input.side_effect = ["", "https://", "bad", url, ""]
-    assert runner.run(nullcontext) is RunnerState.COMPLETED
-    assert runner.navigator.open_course_chapters.call_args_list[0].args[1].url == url
-    runner.navigator.navigate_to_unit.assert_called_once_with(page, SECOND)
-    assert load_checkpoint(runner.config.state_file, url).completed_unit_ids == ["一", "二"]
-    assert runner.auth.attach_detached_session.call_count == (1 if courses else 2)
-    assert runner.auth.disconnect_session.call_count == runner.auth.attach_detached_session.call_count
-
-
-@pytest.mark.parametrize("courses,answers", [
-    ([], ["", "n"]), (COURSES, ["", "n"]), (COURSES, ["", "1", "n"]),
-    (COURSES, ["", "1", KeyboardInterrupt]),
+@pytest.mark.parametrize("found,on_task,units", [
+    (False, True, []), (True, False, []), (False, False, [FIRST]), (True, True, [FIRST]),
 ])
-def test_cancel_course_or_speed_keeps_edge_open(interactive, courses, answers):
+def test_unverified_catalog_never_completes(interactive, page, found, on_task, units):
     runner = interactive
-    runner.navigator.list_courses.return_value = courses
-    runner._input.side_effect = answers
+    runner.navigator.find_chapter_page.return_value = ChapterPageMatch(
+        found, page, COURSE.url, COURSE.title, units, on_task, "目录不可用"
+    )
+    runner._input.side_effect = ["y", "n"]
+    assert runner.run(nullcontext) is RunnerState.INIT
+    assert "目录不可用" in output(runner) and "已完成" not in output(runner)
+    runner.auth.disconnect_session.assert_called_once()
+    runner.navigator.navigate_to_unit.assert_not_called()
+    runner.notifier.notify_info.assert_not_called()
+    assert not Path(runner.config.state_file).exists()
+
+
+@pytest.mark.parametrize("has_tab_check", [True, False])
+def test_legacy_navigator_scans_tabs_in_reverse(interactive, page, has_tab_check):
+    runner = interactive
+    del runner.navigator.find_chapter_page
+    context = runner.auth.start_detached_browser.return_value.context
+    other = SimpleNamespace(url="https://example.org/other")
+    context.pages = [page, other]
+    if has_tab_check:
+        runner.navigator.is_on_task_tab.side_effect = lambda active: active is other
+    else:
+        del runner.navigator.is_on_task_tab
+        runner.navigator.scan_units.side_effect = [[], [FIRST], [FIRST]]
+    runner._input.side_effect = ["r", ""]
+    assert runner.run(nullcontext) is RunnerState.COMPLETED
+    assert runner.navigator.scan_units.call_args_list == (
+        ([] if has_tab_check else [call(other, set())]) + [call(page, set()), call(page, {"一"})]
+    )
+    runner.navigator.navigate_to_unit.assert_called_once_with(page, FIRST)
+    assert runner.checkpoint.course_url == COURSE.url
+
+
+def test_all_done_merges_checkpoint_before_counting(interactive):
+    runner = interactive
+    save_checkpoint(runner.config.state_file, RunCheckpoint(COURSE.url, ["一", "旧课时"]))
+    runner.navigator.find_chapter_page.return_value.units = [FIRST, replace(SECOND, completed=True)]
+    runner._input.side_effect = ["r"]
+    assert runner.run(nullcontext) is RunnerState.COMPLETED
+    assert "已扫描《数学》章节目录：共 2 个课时，已完成 2 个，未完成 0 个。" in output(runner)
+    assert "本课程所有章节均已完成！" in output(runner)
+    runner.navigator.scan_units.assert_not_called()
+    runner.navigator.navigate_to_unit.assert_not_called()
+    runner.player.get_available_speeds.assert_not_called()
+    assert load_checkpoint(runner.config.state_file, COURSE.url).last_state == "completed"
+
+
+@pytest.mark.parametrize("answer", ["n", "no", EOFError, KeyboardInterrupt])
+def test_cancel_speed_keeps_edge_open(interactive, answer):
+    runner = interactive
+    runner._input.side_effect = ["", answer]
     assert runner.run(nullcontext) is RunnerState.INIT
     session = runner.auth.start_detached_browser.return_value
     runner.auth.disconnect_session.assert_called_once_with(session)
     session.context.close.assert_not_called()
+    runner.player.get_available_speeds.assert_called_once()
     runner.player.ensure_video_task_playing.assert_not_called()
     runner.notifier.notify_info.assert_not_called()
     assert not Path(runner.config.state_file).exists()
@@ -488,7 +533,7 @@ def test_cancel_course_or_speed_keeps_edge_open(interactive, courses, answers):
 ])
 def test_select_available_speed(interactive, page, speeds, answer, expected):
     runner = interactive
-    runner._input.side_effect = ["", "1", "invalid", "1.7", answer]
+    runner._input.side_effect = ["", "invalid", "1.7", answer]
     runner.player.get_available_speeds.return_value = speeds
     assert runner.run(nullcontext) is RunnerState.COMPLETED
     runner.player.get_available_speeds.assert_called_once_with(page, VIDEO.frame)
@@ -505,7 +550,7 @@ def test_explicit_speed_skips_prompt(interactive, page, target, expected):
     runner.config.preserve_user_speed = False
     runner.config.target_speed = target
     runner.config.muted = False
-    runner._input.side_effect = ["", "1"]
+    runner._input.side_effect = [""]
     assert runner.run(nullcontext) is RunnerState.COMPLETED
     runner.player.ensure_video_task_playing.assert_called_once_with(
         page, VIDEO, target_speed=expected, muted=False
@@ -516,21 +561,24 @@ def test_explicit_speed_skips_prompt(interactive, page, target, expected):
 
 def test_continuous_natural_order_skips_and_multiple_tasks(interactive, page):
     runner = interactive
-    runner._input.side_effect = ["", "2", "2"]
-    runner.navigator.scan_units.return_value = [
-        TaskUnit(str(i), f"1.{i}", completed=i in (1, 3), order_key=(1, i))
-        for i in (5, 3, 4, 2, 1)
+    runner._input.side_effect = ["", "2"]
+    save_checkpoint(runner.config.state_file, RunCheckpoint(COURSE.url, ["1"]))
+    units = [
+        TaskUnit(str(i), f"1.{i}", completed=i == 3, has_video=i != 6, order_key=(1, i))
+        for i in (10, 3, 4, 2, 1, 6)
     ]
+    runner.navigator.find_chapter_page.return_value.units = units
+    runner.navigator.scan_units.return_value = units
     events = []
 
     def locate(active, ids):
-        tasks = {"2": [VIDEO, OTHER], "4": [], "5": [VIDEO]}
+        tasks = {"2": [VIDEO, OTHER], "4": [], "10": [VIDEO]}
         return next((task for task in tasks[runner.checkpoint.last_unit_id]
                      if task.task_id not in ids), None)
 
     def play(active, task, *, target_speed, muted):
         assert target_speed == 1.25 and muted
-        persisted = load_checkpoint(runner.config.state_file, COURSES[1].url)
+        persisted = load_checkpoint(runner.config.state_file, COURSE.url)
         events.append((active.url.split("/")[-1], task.task_id, persisted.completed_unit_ids))
         return PLAYING
 
@@ -538,17 +586,19 @@ def test_continuous_natural_order_skips_and_multiple_tasks(interactive, page):
     runner.player.ensure_video_task_playing.side_effect = play
     assert runner.run(nullcontext) is RunnerState.COMPLETED
     assert [c.args[1].title for c in runner.navigator.navigate_to_unit.call_args_list] == [
-        "1.2", "1.4", "1.5",
+        "1.2", "1.4", "1.10",
     ]
-    assert events == [("2", "v1", []), ("2", "v2", []), ("5", "v1", ["2", "4"])]
+    assert events == [("2", "v1", ["1"]), ("2", "v2", ["1"]), ("10", "v1", ["1", "2", "4", "6"])]
     assert runner.player.locate_unfinished_video_frame.call_args_list == [
         call(page, set()), call(page, {"v1"}), call(page, {"v1", "v2"}),
         call(page, set()), call(page, set()), call(page, {"v1"}),
     ]
     runner.player.get_available_speeds.assert_called_once_with(page, VIDEO.frame)
-    assert runner.checkpoint.completed_unit_ids == ["2", "4", "5"]
+    assert runner.checkpoint.completed_unit_ids == ["1", "2", "4", "6", "10"]
     assert runner.checkpoint.last_state == "completed"
     log = output(runner)
+    assert "已扫描《数学》章节目录：共 6 个课时，已完成 2 个，未完成 4 个。" in log
+    assert "跳过无未完成视频的课时：1.6" in log
     assert log.index("已完成课时：1.1") < log.index("视频二") < log.index("已完成课时：1.3")
     assert "跳过无未完成视频的课时：1.4" in log
     runner.notifier.notify_info.assert_called_once_with("课程全部完成", ANY)
@@ -557,15 +607,23 @@ def test_continuous_natural_order_skips_and_multiple_tasks(interactive, page):
 @pytest.mark.parametrize("sidebar", [[], [FIRST], [replace(SECOND, completed=True)]])
 def test_catalog_fallback_rescans_and_uses_new_page(interactive, page, sidebar):
     runner = interactive
-    runner._input.side_effect = ["", "1", ""]
-    other_page = SimpleNamespace(url=COURSES[0].url)
-    runner.navigator.open_course_chapters.side_effect = [page, other_page, other_page]
-    runner.navigator.scan_units.side_effect = [
-        [FIRST, SECOND], sidebar, [FIRST, SECOND], [], [FIRST, SECOND],
-    ]
+    runner._input.side_effect = ["", ""]
+    runner.navigator.find_chapter_page.return_value.units = [FIRST, SECOND]
+    other_page = SimpleNamespace(url=COURSE.url, on_task=True)
+
+    def reopen(active, course):
+        assert active is page and course == COURSE
+        # Loading the same top-level URL defaults to Tasks. Selecting Chapters changes only the tab.
+        other_page.on_task = False
+        return other_page
+
+    runner.navigator.open_course_chapters.side_effect = reopen
+    runner.navigator.is_on_task_tab.side_effect = lambda active: getattr(active, "on_task", False)
+    runner.navigator.scan_units.side_effect = [sidebar, [FIRST, SECOND], [FIRST, SECOND]]
     assert runner.run(nullcontext) is RunnerState.COMPLETED
-    assert runner.navigator.open_course_chapters.call_args_list == [
-        call(page, COURSES[0]), call(page, COURSES[0]), call(other_page, COURSES[0]),
+    runner.navigator.open_course_chapters.assert_called_once_with(page, COURSE)
+    assert runner.navigator.scan_units.call_args_list == [
+        call(page, {"一"}), call(other_page, {"一"}), call(other_page, {"一", "二"}),
     ]
     assert runner.navigator.navigate_to_unit.call_args_list == [
         call(page, FIRST), call(other_page, SECOND),
@@ -573,10 +631,37 @@ def test_catalog_fallback_rescans_and_uses_new_page(interactive, page, sidebar):
     assert runner.checkpoint.completed_unit_ids == ["一", "二"]
 
 
+@pytest.mark.parametrize("units,on_task", [
+    ([], False), ([], True), ([replace(FIRST, completed=True)], True), ([SECOND], True),
+])
+def test_inconclusive_recheck_stops_and_saves_progress(interactive, page, units, on_task):
+    runner = interactive
+    runner._input.side_effect = ["", ""]
+    runner.navigator.find_chapter_page.return_value.units = [FIRST, SECOND]
+    runner.navigator.scan_units.side_effect = [[], units]
+    runner.navigator.is_on_task_tab.side_effect = lambda active: on_task and active.url == COURSE.url
+    assert runner.run(nullcontext) is RunnerState.ERROR
+    runner.navigator.open_course_chapters.assert_called_once_with(page, COURSE)
+    runner.navigator.navigate_to_unit.assert_called_once_with(page, FIRST)
+    runner.notifier.notify_info.assert_not_called()
+    runner.auth.disconnect_session.assert_called_once()
+    saved = load_checkpoint(runner.config.state_file, COURSE.url)
+    assert saved.last_state == "error" and saved.completed_unit_ids == ["一"]
+    assert "未能重新定位到课程「章节」目录" in output(runner)
+    assert "本课程所有章节均已完成" not in output(runner)
+
+
+def test_noninteractive_empty_scan_never_completes(runner, page):
+    runner.navigator.scan_units.return_value = []
+    assert runner.run_on_page(page) is RunnerState.ERROR
+    runner.notifier.notify_info.assert_not_called()
+
+
 @pytest.mark.parametrize("kind", list(AuthAlertKind))
 def test_interactive_resumes_after_human_verification(interactive, page, kind):
     runner = interactive
-    runner._input.side_effect = ["", "1", "1.25"]
+    runner._input.side_effect = ["", "1.25"]
+    runner.navigator.find_chapter_page.return_value.units = [FIRST, SECOND]
     runner.navigator.scan_units.return_value = [FIRST, SECOND]
     event = AuthAlertEvent(kind, "验证", "请人工处理")
     runner.guard.detect_non_login_auth.side_effect = [None, event, None]
@@ -592,7 +677,7 @@ def test_interactive_resumes_after_human_verification(interactive, page, kind):
     assert states[states.index("waiting_human") + 1] == "playing"
     runner.notifier.notify_auth_required.assert_called_once_with(event)
     assert runner.guard.detect_non_login_auth.call_args_list[1] == call(
-        page, is_initial_login_phase=False, course_title=COURSES[0].title, unit_title=FIRST.title
+        page, is_initial_login_phase=False, course_title=COURSE.title, unit_title=FIRST.title
     )
     assert runner.guard.is_auth_cleared.call_args_list == [call(page, event)] * 2
     assert page.wait_for_timeout.call_args_list == [call(3000), call(2000)]
@@ -604,7 +689,7 @@ def test_interactive_resumes_after_human_verification(interactive, page, kind):
 
 def test_blocked_unit_is_not_skipped(interactive):
     runner = interactive
-    runner._input.side_effect = ["", "1"]
+    runner._input.side_effect = [""]
     runner.guard.detect_non_login_auth.return_value = AuthAlertEvent(
         AuthAlertKind.SESSION_EXPIRED, "掉线", "重新登录"
     )
@@ -620,7 +705,7 @@ def test_blocked_unit_is_not_skipped(interactive):
 def test_interactive_restores_speed_pause_and_stall_on_correct_task(interactive, page):
     runner = interactive
     runner.config.stall_timeout_sec = 6
-    runner._input.side_effect = ["", "1", ""]
+    runner._input.side_effect = ["", ""]
     normal = replace(PLAYING, playback_rate=1.5)
     runner.player.read_video_task_status.side_effect = [
         replace(normal, is_playing=False), replace(normal, playback_rate=1), normal, ENDED,
@@ -634,7 +719,8 @@ def test_interactive_restores_speed_pause_and_stall_on_correct_task(interactive,
 
 def test_legacy_player_skips_empty_first_unit_then_plays(interactive, page):
     runner = interactive
-    runner._input.side_effect = ["", "1", ""]
+    runner._input.side_effect = ["", ""]
+    runner.navigator.find_chapter_page.return_value.units = [FIRST, SECOND]
     runner.navigator.scan_units.return_value = [FIRST, SECOND]
     del runner.player.locate_unfinished_video_frame
     del runner.player.ensure_video_task_playing
@@ -646,34 +732,16 @@ def test_legacy_player_skips_empty_first_unit_then_plays(interactive, page):
     runner.player.ensure_playing_and_speed.assert_called_once_with(page, target_speed=1.5, muted=True)
 
 
-def test_catalog_redirect_waits_for_login_without_cdp(interactive):
-    runner = interactive
-    runner.navigator.scan_units.side_effect = [[], [FIRST], [FIRST], [FIRST]]
-    runner.auth.is_logged_in.return_value = False
-    runner._input.side_effect = ["", "1", "", "1", ""]
-    history = Mock()
-    history.attach_mock(runner.auth.disconnect_session, "detach")
-    history.attach_mock(runner._input, "prompt")
-    history.attach_mock(runner.auth.attach_detached_session, "attach")
-    assert runner.run(nullcontext) is RunnerState.COMPLETED
-    session = runner.auth.start_detached_browser.return_value
-    assert history.method_calls[3:6] == [
-        call.detach(session), call.prompt(ANY), call.attach(None, session),
-    ]
-    runner.notifier.notify_info.assert_called_once_with("课程全部完成", ANY)
-    assert runner.checkpoint.completed_unit_ids == [FIRST.unit_id]
-
-
 def test_all_skipped_never_prompts_for_speed(interactive):
     runner = interactive
-    runner.navigator.scan_units.return_value = [
+    runner.navigator.find_chapter_page.return_value.units = [
         replace(FIRST, completed=True), replace(SECOND, has_video=False),
     ]
-    runner._input.side_effect = ["", "2"]
+    runner._input.side_effect = [""]
     assert runner.run(nullcontext) is RunnerState.COMPLETED
     runner.navigator.navigate_to_unit.assert_not_called()
     runner.player.get_available_speeds.assert_not_called()
-    assert load_checkpoint(runner.config.state_file, COURSES[1].url).completed_unit_ids == ["二"]
+    assert load_checkpoint(runner.config.state_file, COURSE.url).completed_unit_ids == ["二"]
     assert "跳过无未完成视频的课时：第二课" in output(runner)
 
 
@@ -682,7 +750,7 @@ def test_stale_frame_does_not_replay_finished_tasks(interactive, page):
     runner.player.locate_unfinished_video_frame.side_effect = None
     runner.player.locate_unfinished_video_frame.return_value = VIDEO
     runner.player.list_video_tasks.return_value = [VIDEO, replace(OTHER, completed=True)]
-    runner._input.side_effect = ["", "1", ""]
+    runner._input.side_effect = ["", ""]
     assert runner.run(nullcontext) is RunnerState.COMPLETED
     runner.player.ensure_video_task_playing.assert_called_once_with(
         page, VIDEO, target_speed=1.5, muted=True
@@ -691,7 +759,7 @@ def test_stale_frame_does_not_replay_finished_tasks(interactive, page):
 
 def test_native_disconnect_on_monitor_interrupt(interactive):
     runner = interactive
-    runner._input.side_effect = ["", "1", ""]
+    runner._input.side_effect = ["", ""]
     runner.player.read_video_task_status.side_effect = KeyboardInterrupt
     with pytest.raises(KeyboardInterrupt):
         runner.run(nullcontext)
