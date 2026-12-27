@@ -2,12 +2,18 @@
 
 from __future__ import annotations
 
+import shutil
+import socket
+import subprocess
+import sys
 import time
+from contextlib import closing
+from http.client import HTTPConnection, HTTPException
 from pathlib import Path
 from typing import Any, Callable, Optional
 from urllib.parse import urlsplit
 
-from .contracts import AppConfig, SelectorConfig
+from .contracts import AppConfig, BrowserSession, SelectorConfig
 from .course_navigator import CourseNavigator
 
 
@@ -17,6 +23,68 @@ _PLAYBACK_ARGS = (
     "--disable-renderer-backgrounding",
     "--autoplay-policy=no-user-gesture-required",
 )
+
+
+def resolve_browser_executable(config: AppConfig) -> str:
+    """Prefer an explicit binary, then the requested browser and its fallback."""
+    if config.browser_executable:
+        executable = Path(config.browser_executable).expanduser()
+        if executable.is_file():
+            return str(executable.resolve())
+
+    edge = (
+        (r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+         r"C:\Program Files\Microsoft\Edge\Application\msedge.exe"),
+        ("msedge", "msedge.exe"),
+    )
+    chrome = (
+        (r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+         r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe"),
+        ("chrome",),
+    )
+    browsers = (chrome, edge) if config.browser_channel == "chrome" else (edge, chrome)
+    for paths, names in browsers:
+        for path in paths:
+            if Path(path).is_file():
+                return path
+        for name in names:
+            if executable_path := shutil.which(name):
+                return executable_path
+    raise FileNotFoundError("未找到 Microsoft Edge 或 Google Chrome，请设置 browser_executable 路径。")
+
+
+def _cdp_ready(port: int) -> bool:
+    # Probe loopback directly, even when the user has an HTTP proxy configured.
+    try:
+        with closing(HTTPConnection("127.0.0.1", port, timeout=0.5)) as connection:
+            connection.request("GET", "/json/version")
+            return connection.getresponse().status == 200
+    except (OSError, HTTPException):
+        return False
+
+
+def _start_browser(config: AppConfig, port: int) -> subprocess.Popen:
+    executable = resolve_browser_executable(config)
+    profile = Path(config.profile_dir).expanduser().resolve()
+    profile.mkdir(parents=True, exist_ok=True)
+    args = [
+        executable,
+        f"--remote-debugging-port={port}",
+        f"--user-data-dir={profile}",
+        "--no-first-run",
+        "--no-default-browser-check",
+        *_PLAYBACK_ARGS,
+        "--headless=new" if config.headless else "--new-window",
+        config.course_url or "https://i.chaoxing.com/",
+    ]
+    if sys.platform == "win32":
+        options = dict(creationflags=subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP)
+    else:
+        options = dict(start_new_session=True)
+    return subprocess.Popen(
+        args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        close_fds=True, **options,
+    )
 
 
 def _on_chaoxing(url: str) -> bool:
@@ -56,6 +124,51 @@ class AuthManager:
                 # The requested browser may not be installed on this machine.
                 continue
         return launch(**options)
+
+    def launch_detached_session(self, playwright: Any, config: AppConfig) -> BrowserSession:
+        port = config.cdp_port
+        if port is None:
+            with socket.socket() as sock:
+                sock.bind(("127.0.0.1", 0))
+                port = sock.getsockname()[1]
+        elif not 1 <= port <= 65535:
+            raise ValueError("cdp_port 必须在 1 到 65535 之间")
+
+        cdp_url = f"http://127.0.0.1:{port}"
+        reuse = config.cdp_port is not None and _cdp_ready(port)
+        process = None if reuse else _start_browser(config, port)
+        try:
+            if process is not None:
+                deadline = time.monotonic() + 20
+                while not _cdp_ready(port):
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError(f"等待浏览器 CDP 就绪超时：{cdp_url}")
+                    time.sleep(0.2)
+            browser = playwright.chromium.connect_over_cdp(cdp_url)
+            contexts = browser.contexts
+            context = contexts[0] if contexts else browser.new_context()
+            return BrowserSession(
+                context=context, browser=browser, process=process, cdp_url=cdp_url,
+                detached=True, reused_existing=reuse,
+            )
+        except BaseException:
+            # Only a failed launch owns a process to clean up, including on Ctrl+C.
+            if process is not None:
+                process.terminate()
+                try:
+                    process.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait()
+            raise
+
+    def disconnect_session(self, session: BrowserSession) -> None:
+        if session.detached:
+            # Closing the CDP client preserves the browser and its default context.
+            if session.browser is not None:
+                session.browser.close()
+        else:
+            session.context.close()
 
     def is_logged_in(self, page: Any) -> bool:
         try:

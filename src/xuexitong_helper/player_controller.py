@@ -9,7 +9,7 @@ from typing import Any, Iterator, Optional
 
 from playwright.sync_api import Error
 
-from .contracts import PlaybackStatus, SelectorConfig
+from .contracts import DetectedVideoSession, PlaybackStatus, SelectorConfig
 
 
 _TIMEOUT_MS = 800
@@ -112,6 +112,44 @@ class PlayerController:
             except Error:
                 continue
         return fallback or loading
+
+    def find_active_video_session(self, context_or_pages: Any) -> DetectedVideoSession:
+        """Inspect newest tabs first without changing the user's playback settings."""
+        pages = getattr(context_or_pages, "pages", context_or_pages)
+        candidate = None
+        for page in reversed(list(pages)):
+            try:
+                if page.is_closed():
+                    continue
+                frame = self.locate_video_frame(page)
+                if frame is None:
+                    continue
+                status = self.read_status(page)
+                if status.error is not None:
+                    # A video module can be present before its video has loaded.
+                    continue
+                ready = not status.ended and (status.is_playing or status.current_time > 0)
+                if not ready and candidate is not None:
+                    continue
+                if ready:
+                    reason = "已检测到视频已开启并正在播放"
+                elif status.ended:
+                    reason = "当前视频已播放完毕，请切换到未完成的视频节并点击播放"
+                else:
+                    reason = "已检测到视频元素但尚未开启播放，请先在 Edge 中点击播放并调好倍速"
+                candidate = DetectedVideoSession(
+                    is_ready=ready, page=page, frame=frame, page_url=page.url,
+                    page_title=page.title(), status=status, reason=reason,
+                )
+                if ready:
+                    return candidate
+            except Error:
+                # A tab can close or navigate during the scan.
+                continue
+        return candidate or DetectedVideoSession(
+            is_ready=False,
+            reason="未在当前 Edge 标签页中检测到视频，请先选好课程并进入具体视频页面",
+        )
 
     def enforce_speed(self, frame: Any, target_speed: float = 2.0) -> tuple[bool, float]:
         self._target_speed = target_speed

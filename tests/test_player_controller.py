@@ -92,6 +92,9 @@ class MockPage:
     def __init__(self, main, *frames):
         self.main_frame = main
         self.frames = [main, *frames]
+        self.url = main.url
+        self.title = Mock(return_value="课程视频")
+        self.is_closed = Mock(return_value=False)
 
 
 @pytest.fixture
@@ -126,6 +129,53 @@ def test_loading_module_does_not_displace_ready_video(player):
     assert player.locate_video_frame(MockPage(main, module)) is main
     assert player.locate_video_frame(MockPage(module)) is module
     assert player.read_status(MockPage(module)).error
+
+
+def test_newest_ready_tab_wins_without_changing_playback(player):
+    older = MockPage(MockFrame(MockVideo(paused=False)))
+    video = MockVideo(paused=False, currentTime=0, playbackRate=1.5)
+    frame = MockFrame(video)
+    ready = MockPage(MockFrame(url="https://example.org/course"), frame)
+    pending = MockPage(MockFrame(MockVideo(currentTime=0)))
+    finished = MockPage(MockFrame(MockVideo(ended=True)))
+    closed = MockPage(MockFrame(MockVideo(paused=False)))
+    closed.is_closed.return_value = True
+    context = Mock(pages=[older, ready, pending, finished, closed])
+    result = player.find_active_video_session(context)
+    assert result.is_ready and result.page is ready and result.frame is frame
+    assert result.page_url == ready.url and result.page_title == "课程视频"
+    assert result.status == player.read_status(ready)
+    assert result.reason == "已检测到视频已开启并正在播放"
+    assert not video.actions
+    older.is_closed.assert_not_called()
+    closed.title.assert_not_called()
+
+
+def test_paused_after_progress_is_ready(player):
+    page = MockPage(MockFrame(MockVideo(paused=True, currentTime=2)))
+    result = player.find_active_video_session((page,))
+    assert result.is_ready and result.page is page and not result.status.is_playing
+
+
+@pytest.mark.parametrize("ended, reason", [
+    (True, "当前视频已播放完毕，请切换到未完成的视频节并点击播放"),
+    (False, "已检测到视频元素但尚未开启播放，请先在 Edge 中点击播放并调好倍速"),
+])
+def test_newest_inactive_candidate_keeps_details(player, ended, reason):
+    older = MockPage(MockFrame(MockVideo(ended=not ended, currentTime=0)))
+    page = MockPage(MockFrame(MockVideo(ended=ended, currentTime=90 if ended else 0)))
+    result = player.find_active_video_session([older, page])
+    assert not result.is_ready and result.reason == reason
+    assert result.page is page and result.frame is page.main_frame
+    assert result.status == player.read_status(page)
+
+
+def test_empty_pages_and_loading_frames_have_no_video(player):
+    loading = MockPage(MockFrame(url="/ananas/modules/video/"))
+    for pages in ([], [MockPage(MockFrame()), loading]):
+        result = player.find_active_video_session(pages)
+        assert not result.is_ready and result.page is result.frame is result.status is None
+        assert result.reason == "未在当前 Edge 标签页中检测到视频，请先选好课程并进入具体视频页面"
 
 
 @pytest.mark.parametrize("label, attrs, speed", [
