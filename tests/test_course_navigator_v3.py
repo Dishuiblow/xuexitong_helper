@@ -6,7 +6,7 @@ from unittest.mock import Mock
 import pytest
 from playwright.sync_api import Error, sync_playwright
 
-from xuexitong_helper.contracts import CourseInfo, SelectorConfig, TaskUnit
+from xuexitong_helper.contracts import CourseInfo, SelectorConfig, TaskKind, TaskUnit
 from xuexitong_helper.course_navigator import CourseNavigator, parse_chapter_order
 
 
@@ -200,6 +200,109 @@ def test_sidebar_counts_parent_filter_and_inner_click(page):
     assert unit.metadata["click_selector"] == ".posCatalog_name"
     assert nav.navigate_to_unit(page, unit)
     assert page.locator("#b.active").count() == 1
+
+
+def test_media_and_untyped_chapters_follow_natural_order(page):
+    page.set_content("""
+        <div data-unit-id="slides" data-type="ppt">1.10 总结</div>
+        <div data-unit-id="unknown" class="posCatalog_select">
+            <span class="posCatalog_name">1.3 例题</span><i class="orangeNew">2</i>
+        </div>
+        <div data-unit-id="notes" data-type="PDF">1.2 笔记</div>
+        <div data-unit-id="movie" data-type="video">1.11 演示</div>
+    """)
+    nav = CourseNavigator()
+    units = nav.scan_units(page)
+    assert all(u.has_video for u in units)
+    assert units[1].unfinished_count == 2
+    assert units[3].metadata["task_kind"] == TaskKind.VIDEO.value
+    done = set()
+    for expected in ("notes", "unknown", "slides", "movie"):
+        assert nav.find_next_unit(units, done).unit_id == expected
+        done.add(expected)
+    assert nav.find_next_unit(units, done) is None
+
+
+def test_document_hints_identify_ppt_tasks(page):
+    page.set_content("""
+        <div class="chapter_item" data-type="ppt">1</div>
+        <div class="chapter_item" data-type="pptx">2</div>
+        <div class="chapter_item" data-type="pdf">3</div>
+        <div class="chapter_item" data-task-type="document">4</div>
+        <div class="chapter_item"><i class="icon-ppt"></i>5</div>
+        <div class="chapter_item"><img alt="课件">6</div>
+        <div class="chapter_item">7 讲义</div>
+        <div class="chapter_item">8 PPT演示</div>
+        <div class="chapter_item"><img src="https://example.org/icons/ppt.svg">9</div>
+    """)
+    units = CourseNavigator().scan_units(page)
+    assert len(units) == 9
+    assert all(u.has_video and u.metadata["task_kind"] == TaskKind.PPT.value for u in units)
+
+
+def test_explicit_non_media_tasks_override_document_hints(page):
+    types = ["quiz", "work", "exam", "homework", "discuss", "bbs", "questionnaire"]
+    page.set_content("".join(
+        f'<div class="chapter_item" data-type="{kind}">课件 {kind}</div>' for kind in types
+    ) + '<div class="chapter_item" data-has-video="false" data-type="ppt">讲义</div>')
+    nav = CourseNavigator()
+    units = nav.scan_units(page)
+    assert len(units) == len(types) + 1
+    assert all(not u.has_video and u.metadata["task_kind"] == TaskKind.OTHER.value for u in units)
+    assert nav.find_next_unit(units) is None
+
+
+@pytest.mark.parametrize("module", ["pdf", "ppt"])
+def test_only_document_iframe_changes(page, module):
+    page.set_content(f"""
+        <iframe src="https://example.org/ananas/modules/{module}/index.html?id=1"></iframe>
+        <button class="chapter_item" onclick="document.querySelector('iframe').src =
+            'https://example.org/ananas/modules/{module}/index.html?id=2'">1.2 讲义</button>
+    """)
+    nav = CourseNavigator()
+    unit, = nav.scan_units(page)
+    assert nav.navigate_to_unit(page, unit)
+    assert page.locator("iframe").get_attribute("src").endswith("id=2")
+    assert not page.locator("video").count()
+
+
+def test_main_iframe_source_change_before_navigation_commits(page):
+    page.set_content("""
+        <iframe name="content" id="iframe" srcdoc="原任务"></iframe>
+        <button class="chapter_item" onclick="document.querySelector('iframe').src =
+            'https://example.org/lesson/2'">1.2</button>
+    """)
+    nav = CourseNavigator()
+    unit, = nav.scan_units(page)
+    assert nav.navigate_to_unit(page, unit)
+    assert page.frames[1].url == "about:srcdoc"
+
+
+@pytest.mark.parametrize("link", [
+    'href="#" onclick="window.open(\'/work/2\'); return false"',
+    'href="/work/2" target="_blank"',
+])
+def test_task_popup_preserves_catalog(page, link):
+    page.goto("https://example.org/catalog")
+    page.set_content(f'<a class="chapter_item" {link}>点进去回答问题</a>')
+    nav = CourseNavigator()
+    unit, = nav.scan_units(page)
+    assert nav.navigate_to_unit(page, unit)
+    assert page.url == "https://example.org/catalog"
+    assert page.context.pages[-1].url == "https://example.org/work/2"
+
+
+def test_task_link_in_content_changes_without_video_or_navigation(page):
+    page.set_content("""
+        <button class="chapter_item" onclick="document.querySelector('main a').href =
+            '/work/2'">1.2</button>
+        <button class="chapter_item" onclick="void(0)">1.3</button>
+        <main><a href="/work/1">点进去回答问题</a></main>
+    """)
+    nav = CourseNavigator()
+    changed, unchanged = nav.scan_units(page)
+    assert nav.navigate_to_unit(page, changed)
+    assert not nav.navigate_to_unit(page, unchanged)
 
 
 def test_detect_same_url_video_frame_reload_and_reject_noop(page):
