@@ -25,6 +25,8 @@ from xuexitong_helper.contracts import (
     NotifyResult,
     PlaybackStatus,
     PlayerControllerProtocol,
+    PptCompletionResult,
+    PptTask,
     RunCheckpoint,
     RunnerState,
     TaskUnit,
@@ -45,7 +47,7 @@ def page():
 
 
 @pytest.fixture
-def runner(tmp_path):
+def base_runner(tmp_path):
     config = AppConfig(state_file=str(tmp_path / "progress.json"))
     auth = create_autospec(AuthManagerProtocol, instance=True)
     auth.ensure_logged_in.return_value = True
@@ -59,6 +61,7 @@ def runner(tmp_path):
     player = create_autospec(PlayerControllerProtocol, instance=True)
     player.ensure_playing_and_speed.return_value = PLAYING
     player.read_status.return_value = ENDED
+    player.locate_unfinished_ppt_task.return_value = None
     guard = create_autospec(GuardDetectorProtocol, instance=True)
     guard.detect_non_login_auth.return_value = None
     notifier = create_autospec(NotifierProtocol, instance=True)
@@ -74,6 +77,15 @@ def runner(tmp_path):
         sleep_fn=sleep, clock_fn=lambda: elapsed,
         input_fn=Mock(return_value="n"), print_fn=Mock(),
     )
+
+
+@pytest.fixture
+def runner(base_runner):
+    # Exercise the original page-only player without task discovery APIs.
+    del base_runner.player.locate_video_frame
+    del base_runner.player.locate_unfinished_video_frame
+    del base_runner.player.locate_unfinished_ppt_task
+    return base_runner
 
 
 def test_login_failure_is_silent(runner, page):
@@ -265,8 +277,9 @@ def test_interrupt_closes_browser(runner, page):
 
 def test_navigation_failure_never_marks_unit_complete(runner, page):
     runner.navigator.navigate_to_unit.return_value = False
-    assert runner.run_on_page(page, max_cycles=2) is RunnerState.ERROR
+    assert runner.run_on_page(page, max_cycles=2) is RunnerState.COMPLETED
     assert runner.checkpoint.completed_unit_ids == []
+    assert runner.checkpoint.skipped_unit_ids == ["一"]
     runner.player.ensure_playing_and_speed.assert_not_called()
 
 
@@ -376,7 +389,8 @@ OTHER = VideoTask("v2", "frame2", title="视频二")
 
 
 @pytest.fixture
-def interactive(runner, page):
+def interactive(base_runner, page):
+    runner = base_runner
     session = BrowserSession(context=Mock(pages=[page]), detached=True)
     runner.auth.start_detached_browser.return_value = session
     runner.auth.attach_detached_session.return_value = session
@@ -572,7 +586,7 @@ def test_continuous_natural_order_skips_and_multiple_tasks(interactive, page):
     events = []
 
     def locate(active, ids):
-        tasks = {"2": [VIDEO, OTHER], "4": [], "10": [VIDEO]}
+        tasks = {"2": [VIDEO, OTHER], "4": [], "6": [], "10": [VIDEO]}
         return next((task for task in tasks[runner.checkpoint.last_unit_id]
                      if task.task_id not in ids), None)
 
@@ -586,21 +600,22 @@ def test_continuous_natural_order_skips_and_multiple_tasks(interactive, page):
     runner.player.ensure_video_task_playing.side_effect = play
     assert runner.run(nullcontext) is RunnerState.COMPLETED
     assert [c.args[1].title for c in runner.navigator.navigate_to_unit.call_args_list] == [
-        "1.2", "1.4", "1.10",
+        "1.2", "1.4", "1.6", "1.10",
     ]
-    assert events == [("2", "v1", ["1"]), ("2", "v2", ["1"]), ("10", "v1", ["1", "2", "4", "6"])]
+    assert events == [("2", "v1", ["1"]), ("2", "v2", ["1"]), ("10", "v1", ["1", "2"])]
     assert runner.player.locate_unfinished_video_frame.call_args_list == [
         call(page, set()), call(page, {"v1"}), call(page, {"v1", "v2"}),
-        call(page, set()), call(page, set()), call(page, {"v1"}),
+        *[call(page, set())] * 6, call(page, set()), call(page, {"v1"}),
     ]
     runner.player.get_available_speeds.assert_called_once_with(page, VIDEO.frame)
-    assert runner.checkpoint.completed_unit_ids == ["1", "2", "4", "6", "10"]
+    assert runner.checkpoint.completed_unit_ids == ["1", "2", "10"]
+    assert runner.checkpoint.skipped_unit_ids == ["4", "6"]
     assert runner.checkpoint.last_state == "completed"
     log = output(runner)
     assert "已扫描《数学》章节目录：共 6 个课时，已完成 2 个，未完成 4 个。" in log
-    assert "跳过无未完成视频的课时：1.6" in log
+    assert "跳过非视频/PPT任务（需作答/其他形式）：1.6" in log
     assert log.index("已完成课时：1.1") < log.index("视频二") < log.index("已完成课时：1.3")
-    assert "跳过无未完成视频的课时：1.4" in log
+    assert "跳过非视频/PPT任务（需作答/其他形式）：1.4" in log
     runner.notifier.notify_info.assert_called_once_with("课程全部完成", ANY)
 
 
@@ -725,9 +740,11 @@ def test_legacy_player_skips_empty_first_unit_then_plays(interactive, page):
     del runner.player.locate_unfinished_video_frame
     del runner.player.ensure_video_task_playing
     del runner.player.read_video_task_status
-    runner.player.locate_video_frame.side_effect = [None, VIDEO.frame]
+    del runner.player.locate_unfinished_ppt_task
+    runner.player.locate_video_frame.side_effect = [None, None, None, VIDEO.frame]
     assert runner.run(nullcontext) is RunnerState.COMPLETED
-    assert runner.checkpoint.completed_unit_ids == ["一", "二"]
+    assert runner.checkpoint.completed_unit_ids == ["二"]
+    assert runner.checkpoint.skipped_unit_ids == ["一"]
     runner.player.get_available_speeds.assert_called_once_with(page, VIDEO.frame)
     runner.player.ensure_playing_and_speed.assert_called_once_with(page, target_speed=1.5, muted=True)
 
@@ -737,12 +754,16 @@ def test_all_skipped_never_prompts_for_speed(interactive):
     runner.navigator.find_chapter_page.return_value.units = [
         replace(FIRST, completed=True), replace(SECOND, has_video=False),
     ]
+    runner.navigator.scan_units.return_value = runner.navigator.find_chapter_page.return_value.units
+    runner.player.locate_unfinished_video_frame.side_effect = None
+    runner.player.locate_unfinished_video_frame.return_value = None
     runner._input.side_effect = [""]
     assert runner.run(nullcontext) is RunnerState.COMPLETED
-    runner.navigator.navigate_to_unit.assert_not_called()
+    runner.navigator.navigate_to_unit.assert_called_once_with(ANY, replace(SECOND, has_video=False))
     runner.player.get_available_speeds.assert_not_called()
-    assert load_checkpoint(runner.config.state_file, COURSE.url).completed_unit_ids == ["二"]
-    assert "跳过无未完成视频的课时：第二课" in output(runner)
+    saved = load_checkpoint(runner.config.state_file, COURSE.url)
+    assert saved.completed_unit_ids == [] and saved.skipped_unit_ids == ["二"]
+    assert "跳过非视频/PPT任务（需作答/其他形式）：第二课" in output(runner)
 
 
 def test_stale_frame_does_not_replay_finished_tasks(interactive, page):
@@ -826,3 +847,268 @@ def test_one_click_launcher():
     script = data.decode("utf-8")
     assert "chcp 65001" in script
     assert r'"%~dp0.venv\Scripts\python.exe" -m xuexitong_helper %*' in script
+
+
+PPT = PptTask("v1", "doc-frame")
+PPT_TWO = PptTask("p2", "second-doc-frame")
+BOTTOM = PptCompletionResult(completed=True, scrolled_to_bottom=True)
+
+
+def configure_tasks(runner, units, videos, slides):
+    runner.navigator.find_chapter_page.return_value.units = units
+    runner.navigator.scan_units.return_value = units
+
+    def locate(tasks, ids):
+        return next((
+            item for item in tasks.get(runner.checkpoint.last_unit_id, [])
+            if item.task_id not in ids and not item.completed
+        ), None)
+
+    runner.player.locate_unfinished_video_frame.side_effect = lambda page, ids: locate(videos, ids)
+    runner.player.locate_unfinished_ppt_task.side_effect = lambda page, ids: locate(slides, ids)
+    runner.player.complete_ppt_task.return_value = BOTTOM
+
+
+def test_mixed_course_delays_speed_and_persists_skips(interactive, page):
+    runner = interactive
+    units = [
+        TaskUnit(str(i), f"1.{i}", has_video=i != 1, order_key=(1, i))
+        for i in range(1, 6)
+    ]
+    configure_tasks(runner, units, {"3": [VIDEO, OTHER], "5": [VIDEO]},
+                    {"1": [PPT], "3": [PPT, PPT_TWO]})
+    # Legacy navigators may wrongly exclude PPT chapters.
+    runner.navigator.find_next_unit.side_effect = lambda items, ids: next(
+        (u for u in items if u.has_video and u.unit_id not in ids), None
+    )
+    events = []
+
+    def navigate(active, unit):
+        assert active is page
+        events.append(("open", unit.unit_id))
+        if unit.unit_id in ("3", "5"):
+            saved = load_checkpoint(runner.config.state_file, COURSE.url)
+            assert saved.completed_unit_ids == (["1"] if unit.unit_id == "3" else ["1", "3"])
+            assert saved.skipped_unit_ids == (["2"] if unit.unit_id == "3" else ["2", "4"])
+        return unit.unit_id != "4"
+
+    def scroll(active, task, *, sleep_fn):
+        assert active is page
+        sleep_fn(0.01)
+        events.append(("ppt", task.task_id))
+        return BOTTOM
+
+    def answer(prompt):
+        if prompt == PROMPT:
+            return ""
+        events.append(("speed", runner.checkpoint.last_unit_id))
+        return "1.25"
+
+    runner._input.side_effect = answer
+    runner.navigator.navigate_to_unit.side_effect = navigate
+    runner.player.complete_ppt_task.side_effect = scroll
+    runner.player.ensure_video_task_playing.side_effect = (
+        lambda active, task, **kw: events.append((task.task_id, kw["target_speed"]))
+    )
+    assert runner.run(nullcontext) is RunnerState.COMPLETED
+    assert events == [
+        ("open", "1"), ("ppt", "v1"), ("open", "2"), ("open", "3"),
+        ("speed", "3"), ("v1", 1.25), ("v2", 1.25), ("ppt", "v1"), ("ppt", "p2"),
+        ("open", "4"), ("open", "5"), ("v1", 1.25),
+    ]
+    runner.player.get_available_speeds.assert_called_once_with(page, VIDEO.frame)
+    saved = load_checkpoint(runner.config.state_file, COURSE.url)
+    assert saved.completed_unit_ids == ["1", "3", "5"]
+    assert saved.skipped_unit_ids == ["2", "4"]
+    assert saved.last_state == "completed"
+    runner.navigator.scan_units.assert_called_with(page, {"1", "2", "3", "4", "5"})
+    summary = "本课程全部处理完成：完成 3 节视频/PPT，跳过 2 节答题/其他任务"
+    log = output(runner)
+    assert "跳过非视频/PPT任务（需作答/其他形式）：1.2" in log
+    assert "跳过无法按视频/PPT打开的课时（可能为答题/外链任务）：1.4" in log
+    assert "正在浏览 PPT：1.1（自动滚动至底部）" in log and summary in log
+    runner.notifier.notify_info.assert_called_once_with("课程全部完成", f"《数学》{summary}")
+    runner.auth.start_detached_browser.return_value.context.close.assert_not_called()
+
+
+@pytest.mark.parametrize("interactive_mode", [True, False])
+def test_ppt_only_no_speed_or_video(interactive, page, interactive_mode):
+    runner = interactive
+    configure_tasks(runner, [FIRST, SECOND], {}, {"一": [PPT, PPT_TWO], "二": [PPT]})
+    runner._input.side_effect = [""]
+    if interactive_mode:
+        assert runner.run(nullcontext) is RunnerState.COMPLETED
+        runner._input.assert_called_once_with(PROMPT)
+    else:
+        runner.config.course_url = COURSE.url
+        assert runner.run_on_page(page) is RunnerState.COMPLETED
+        runner._input.assert_not_called()
+    assert runner.checkpoint.completed_unit_ids == ["一", "二"]
+    assert runner.checkpoint.skipped_unit_ids == []
+    assert runner.player.complete_ppt_task.call_args_list == [
+        call(page, ppt, sleep_fn=ANY) for ppt in (PPT, PPT_TWO, PPT)
+    ]
+    runner.player.get_available_speeds.assert_not_called()
+    runner.player.ensure_video_task_playing.assert_not_called()
+    runner.player.ensure_playing_and_speed.assert_not_called()
+
+
+def test_ppt_auth_waits_before_scrolling_next_document(interactive, page):
+    runner = interactive
+    configure_tasks(runner, [FIRST], {}, {"一": [PPT, PPT_TWO]})
+    runner._input.side_effect = [""]
+    event = AuthAlertEvent(AuthAlertKind.FACE_VERIFY, "验证", "请人工处理")
+    runner.guard.detect_non_login_auth.side_effect = [None, event, None]
+    runner.guard.is_auth_cleared.side_effect = [False, True]
+    events = Mock()
+    events.attach_mock(runner.player.complete_ppt_task, "scroll")
+    events.attach_mock(runner.notifier.notify_auth_required, "notify")
+    events.attach_mock(runner.guard.is_auth_cleared, "clear")
+    assert runner.run(nullcontext) is RunnerState.COMPLETED
+    assert events.method_calls == [
+        call.scroll(page, PPT, sleep_fn=ANY), call.notify(event),
+        call.clear(page, event), call.clear(page, event), call.scroll(page, PPT_TWO, sleep_fn=ANY),
+    ]
+    runner.guard.detect_non_login_auth.assert_called_with(
+        page, is_initial_login_phase=False, course_title=COURSE.title, unit_title=FIRST.title,
+    )
+
+
+@pytest.mark.parametrize("kind", ["video", "ppt"])
+def test_task_appears_on_third_poll(interactive, kind):
+    runner = interactive
+    configure_tasks(runner, [FIRST], {}, {})
+    runner._input.side_effect = ["", ""]
+    runner._sleep = Mock()
+    if kind == "video":
+        runner.player.locate_unfinished_video_frame.side_effect = [None, None, VIDEO, None]
+    else:
+        runner.player.locate_unfinished_ppt_task.side_effect = [None, None, PPT, None]
+    assert runner.run(nullcontext) is RunnerState.COMPLETED
+    assert runner._sleep.call_args_list == [call(0.5), call(0.5)]
+    assert runner.checkpoint.completed_unit_ids == ["一"]
+    assert runner.checkpoint.skipped_unit_ids == []
+
+
+def test_legacy_checkpoint_and_invalid_skipped_ids(tmp_path):
+    path = tmp_path / "checkpoint.json"
+    data = {"course_url": COURSE.url, "completed_unit_ids": ["一"]}
+    path.write_text(json.dumps(data), encoding="utf-8")
+    assert load_checkpoint(path, COURSE.url) == RunCheckpoint(COURSE.url, ["一"], [])
+    for invalid in ("二", [1], ["二", None], {}, None):
+        path.write_text(json.dumps(dict(data, skipped_unit_ids=invalid)), encoding="utf-8")
+        assert load_checkpoint(path, COURSE.url) == RunCheckpoint(COURSE.url)
+
+
+def test_resume_never_opens_persisted_question(interactive, page):
+    runner = interactive
+    save_checkpoint(runner.config.state_file, RunCheckpoint(COURSE.url, ["旧"], ["一"]))
+    configure_tasks(runner, [FIRST, SECOND], {}, {"二": [PPT]})
+    runner._input.side_effect = [""]
+    assert runner.run(nullcontext) is RunnerState.COMPLETED
+    runner.navigator.navigate_to_unit.assert_called_once_with(page, SECOND)
+    assert runner.navigator.find_next_unit.call_args_list[0] == call([FIRST, SECOND], {"旧", "一"})
+    runner.navigator.scan_units.assert_called_once_with(page, {"旧", "一", "二"})
+    assert "完成 1 节视频/PPT，跳过 1 节答题/其他任务" in output(runner)
+    assert "已完成 0 个，已跳过 1 个，未完成 1 个" in output(runner)
+
+
+@pytest.mark.parametrize("mode", ["question", "exception", "external"])
+def test_question_loses_sidebar_then_recovers_chapters(interactive, page, mode):
+    runner = interactive
+    configure_tasks(runner, [FIRST, SECOND], {"二": [VIDEO]}, {})
+    runner._input.side_effect = ["", ""]
+    page.context = SimpleNamespace(pages=[page])
+    page.bring_to_front = Mock()
+
+    def navigate(active, unit):
+        assert active is page
+        if unit == FIRST:
+            active.url = "https://example.org/question"
+            active.context.pages.append(SimpleNamespace(url="https://example.org/quiz"))
+            if mode == "exception":
+                raise RuntimeError("external link")
+            return mode == "question"
+        return True
+
+    runner.navigator.navigate_to_unit.side_effect = navigate
+    runner.navigator.scan_units.side_effect = [[], [FIRST, SECOND], [FIRST, SECOND]]
+    assert runner.run(nullcontext) is RunnerState.COMPLETED
+    page.bring_to_front.assert_called_once_with()
+    runner.navigator.open_course_chapters.assert_called_once_with(page, COURSE)
+    assert runner.navigator.navigate_to_unit.call_args_list == [call(page, FIRST), call(page, SECOND)]
+    assert runner.checkpoint.skipped_unit_ids == ["一"]
+    assert runner.checkpoint.completed_unit_ids == ["二"]
+
+
+def test_unrecoverable_catalog_after_navigation_failures(interactive):
+    runner = interactive
+    configure_tasks(runner, [FIRST, SECOND], {}, {})
+    runner._input.side_effect = [""]
+    runner.navigator.navigate_to_unit.side_effect = [False, False]
+    runner.navigator.scan_units.return_value = []
+    runner.navigator.open_course_chapters.side_effect = RuntimeError("catalog lost")
+    assert runner.run(nullcontext) is RunnerState.ERROR
+    assert runner.navigator.navigate_to_unit.call_count == 2
+    assert runner.checkpoint.skipped_unit_ids == ["一", "二"]
+    assert runner.checkpoint.completed_unit_ids == []
+    runner.notifier.notify_info.assert_not_called()
+
+
+def test_unsuccessful_ppt_is_retryable_and_does_not_block_later_unit(interactive):
+    runner = interactive
+    configure_tasks(runner, [FIRST, SECOND], {}, {"一": [PPT], "二": [PPT_TWO]})
+    runner._input.side_effect = [""]
+    runner.player.complete_ppt_task.side_effect = [PptCompletionResult(False, error="超时"), BOTTOM]
+    assert runner.run(nullcontext) is RunnerState.ERROR
+    assert runner.checkpoint.completed_unit_ids == ["二"]
+    assert runner.checkpoint.skipped_unit_ids == []
+    assert "超时" in output(runner)
+    runner.notifier.notify_info.assert_not_called()
+
+
+def test_cli_describes_supported_tasks():
+    description = cli.build_parser().description
+    assert "仅处理视频和 PPT" in description and "自动跳过答题、写作" in description
+
+
+def test_standalone_quiz_is_skipped_but_video_quiz_waits(interactive, page):
+    runner = interactive
+    configure_tasks(runner, [FIRST, SECOND], {"二": [VIDEO]}, {})
+    runner._input.side_effect = ["", ""]
+    quiz = AuthAlertEvent(AuthAlertKind.POPUP_QUIZ, "课堂测验", "请作答")
+    runner.guard.detect_non_login_auth.return_value = quiz
+    runner.guard.is_auth_cleared.side_effect = [False, True]
+    assert runner.run(nullcontext) is RunnerState.COMPLETED
+    assert runner.checkpoint.skipped_unit_ids == ["一"]
+    assert runner.checkpoint.completed_unit_ids == ["二"]
+    runner.notifier.notify_auth_required.assert_called_once_with(quiz)
+    assert runner.guard.is_auth_cleared.call_args_list == [call(page, quiz)] * 2
+    runner.player.ensure_video_task_playing.assert_called_once()
+
+
+def test_stale_ppt_after_viewer_error_advances_to_next_slide_deck(interactive, page):
+    runner = interactive
+    configure_tasks(runner, [FIRST], {}, {"一": [PPT, PPT_TWO]})
+    runner._input.side_effect = [""]
+    runner.player.locate_unfinished_ppt_task.side_effect = None
+    runner.player.locate_unfinished_ppt_task.return_value = PPT
+    runner.player.list_ppt_tasks.return_value = [PPT, PPT_TWO]
+    runner.player.complete_ppt_task.side_effect = [RuntimeError("viewer closed"), BOTTOM]
+    assert runner.run(nullcontext) is RunnerState.COMPLETED
+    assert runner.player.complete_ppt_task.call_args_list == [
+        call(page, PPT, sleep_fn=ANY), call(page, PPT_TWO, sleep_fn=ANY),
+    ]
+    assert runner.checkpoint.completed_unit_ids == ["一"]
+    assert "viewer closed" in output(runner)
+
+
+def test_last_external_link_does_not_erase_verified_catalog(interactive):
+    runner = interactive
+    runner._input.side_effect = [""]
+    runner.navigator.navigate_to_unit.side_effect = [False]
+    runner.navigator.scan_units.return_value = []
+    assert runner.run(nullcontext) is RunnerState.COMPLETED
+    assert runner.checkpoint.skipped_unit_ids == ["一"]
+    assert runner.checkpoint.completed_unit_ids == []
+    runner.player.get_available_speeds.assert_not_called()

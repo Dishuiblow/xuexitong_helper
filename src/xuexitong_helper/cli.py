@@ -30,8 +30,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="xuexitong-helper",
         description=(
-            "在 Edge 中进入学习通课程的「章节」页后按回车扫描，选择可用倍速，"
-            "从最小编号的未看课时开始连续自动播放，遇到认证时提醒人工处理。"
+            "在 Edge 中进入学习通课程的「章节」页后按回车扫描。仅处理视频和 PPT，"
+            "按章节顺序连续播放视频、自动滚动 PPT 至底部，自动跳过答题、写作等其他任务。"
+            "首次播放视频时选择倍速，遇到认证时提醒人工处理。"
         ),
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
