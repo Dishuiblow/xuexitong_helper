@@ -14,7 +14,9 @@ from .contracts import (
     AppConfig,
     AuthAlertEvent,
     AuthManagerProtocol,
+    BrowserSession,
     CourseNavigatorProtocol,
+    DetectedVideoSession,
     GuardDetectorProtocol,
     NotifierProtocol,
     PlayerControllerProtocol,
@@ -63,7 +65,7 @@ class CourseRunner:
         player: PlayerControllerProtocol,
         guard: GuardDetectorProtocol,
         notifier: NotifierProtocol,
-        sleep_fn: Callable[[float], None] = time.sleep,
+        sleep_fn: Optional[Callable[[float], None]] = None,
         clock_fn: Callable[[], float] = time.monotonic,
         log_fn: Optional[Callable[[str], None]] = None,
         input_fn: Callable[[str], str] = input,
@@ -142,10 +144,47 @@ class CourseRunner:
             page, target_speed=target_speed, muted=self.config.muted
         )
 
+    def _wait(self, page: Any, seconds: float) -> None:
+        if self._sleep is not None:
+            self._sleep(seconds)
+            return
+        wait = getattr(page, "wait_for_timeout", None)
+        if callable(wait):
+            try:
+                wait(seconds * 1000)
+                return
+            except Exception:
+                # A tab may close while Playwright is dispatching events.
+                pass
+        time.sleep(seconds)
+
+    def _print_tabs(self, context: Any) -> None:
+        try:
+            pages = list(context.pages)
+        except Exception:
+            self._print("无法读取当前标签页。")
+            return
+        self._print(f"当前检测到 {len(pages)} 个标签页：")
+        for index, page in enumerate(pages, 1):
+            # Login redirects can contain sensitive query parameters.
+            url = ""
+            try:
+                url = (page.url or "").split("?", 1)[0].split("#", 1)[0]
+                title = page.title() if callable(page.title) else page.title
+            except Exception:
+                title = "无法读取标题"
+            self._print(f"  {index}. {title} {url}")
+
     def run_interactive(
         self, context: Any, *, max_cycles: Optional[int] = None
     ) -> RunnerState:
         """Wait for a manually started video and monitor its tab in place."""
+        return self._run_interactive(context, max_cycles=max_cycles)
+
+    def _run_interactive(
+        self, context: Any = None, *, max_cycles: Optional[int] = None,
+        attach: Optional[Callable[[], BrowserSession]] = None,
+    ) -> RunnerState:
         keep_open = self.config.keep_browser_open
         window = "Edge 窗口保持打开" if keep_open else "Edge 窗口将关闭"
         self._print(f"已在独立 Edge 窗口打开学习通。退出或完成后，{window}。")
@@ -164,16 +203,27 @@ class CourseRunner:
             if answer not in ("y", "yes"):
                 self._print("请输入 y 或 n")
                 continue
+            session = attach() if attach is not None else None
             try:
-                detected = self.player.find_active_video_session(context)
-            except Exception as exc:
-                self._print(f"检测未通过：{exc}")
-                continue
-            if not detected.is_ready or detected.page is None:
-                self._print(f"检测未通过：{detected.reason}")
-                continue
-            break
+                active_context = session.context if session is not None else context
+                try:
+                    detected = self.player.find_active_video_session(active_context)
+                except Exception as exc:
+                    self._print(f"检测未通过：{exc}")
+                    continue
+                if not detected.is_ready or detected.page is None:
+                    self._print(f"检测未通过：{detected.reason}")
+                    if session is not None:
+                        self._print_tabs(active_context)
+                    continue
+                return self._monitor_detected(detected, max_cycles)
+            finally:
+                if session is not None:
+                    self.auth.disconnect_session(session)
 
+    def _monitor_detected(
+        self, detected: DetectedVideoSession, max_cycles: Optional[int]
+    ) -> RunnerState:
         target_speed = self.config.target_speed
         rate = detected.status.playback_rate if detected.status else target_speed
         if self.config.preserve_user_speed and rate > 0:
@@ -247,7 +297,7 @@ class CourseRunner:
 
             if pending is not None:
                 if not self.guard.is_auth_cleared(page, pending):
-                    self._sleep(config.human_wait_poll_sec)
+                    self._wait(page, config.human_wait_poll_sec)
                     continue
                 pending = None
                 self._transition(RunnerState.PLAYING)
@@ -288,7 +338,7 @@ class CourseRunner:
                     muted=config.muted,
                 )
                 last_progress = self._clock()
-            self._sleep(config.poll_interval_sec)
+            self._wait(page, config.poll_interval_sec)
         return self.state
 
     @staticmethod
@@ -303,6 +353,16 @@ class CourseRunner:
 
                 playwright_factory = sync_playwright
             with playwright_factory() as playwright:
+                if (
+                    self.config.keep_browser_open and self.config.interactive
+                    and callable(getattr(self.auth, "start_detached_browser", None))
+                    and callable(getattr(self.auth, "attach_detached_session", None))
+                ):
+                    session = self.auth.start_detached_browser(self.config)
+                    return self._run_interactive(
+                        attach=lambda: self.auth.attach_detached_session(playwright, session)
+                    )
+
                 if self.config.keep_browser_open and hasattr(self.auth, "launch_detached_session"):
                     session = self.auth.launch_detached_session(playwright, self.config)
                     try:

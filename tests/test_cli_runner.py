@@ -6,7 +6,7 @@ from contextlib import nullcontext
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock, call, create_autospec
+from unittest.mock import ANY, Mock, call, create_autospec
 
 import pytest
 
@@ -81,6 +81,36 @@ def test_login_failure_is_silent(runner, page):
     runner.guard.detect_non_login_auth.assert_not_called()
     runner.notifier.notify_auth_required.assert_not_called()
     runner.navigator.scan_units.assert_not_called()
+
+
+@pytest.mark.parametrize("mode", ["default", "missing", "error", "injected"])
+def test_monitor_wait_during_verification_and_playback(runner, page, monkeypatch, mode):
+    sleep = Mock()
+    monkeypatch.setattr("xuexitong_helper.runner.time.sleep", sleep)
+    if mode != "missing":
+        page.wait_for_timeout = Mock()
+    if mode == "error":
+        page.wait_for_timeout.side_effect = RuntimeError("closed")
+    custom = Mock()
+    options = {"sleep_fn": custom} if mode == "injected" else {}
+    monitor = CourseRunner(
+        runner.config, runner.auth, runner.navigator, runner.player, runner.guard, runner.notifier,
+        **options,
+    )
+    runner.guard.detect_non_login_auth.side_effect = [
+        AuthAlertEvent(AuthAlertKind.CAPTCHA, "验证", "请人工处理"), None
+    ]
+    runner.guard.is_auth_cleared.side_effect = [False, True]
+    runner.player.read_status.side_effect = [PLAYING, ENDED]
+    assert monitor.run_on_page(page, max_cycles=4) is RunnerState.COMPLETED
+    delays = [runner.config.human_wait_poll_sec, runner.config.poll_interval_sec]
+    expected = [call(seconds) for seconds in delays]
+    assert sleep.call_args_list == (expected if mode in ("missing", "error") else [])
+    assert custom.call_args_list == (expected if mode == "injected" else [])
+    if mode == "injected":
+        page.wait_for_timeout.assert_not_called()
+    elif mode != "missing":
+        assert page.wait_for_timeout.call_args_list == [call(seconds * 1000) for seconds in delays]
 
 
 def test_auto_advance_persists_before_rescan(runner, page):
@@ -440,9 +470,79 @@ def test_interactive_speed_for_stall_recovery(runner, detected, preserve, rate, 
     assert runner.player.recover_if_stalled.call_args.kwargs["target_speed"] == expected
 
 
+def test_native_cancel_never_attaches(runner):
+    runner._input.side_effect = ["?", "n"]
+    assert runner.run(nullcontext) is RunnerState.INIT
+    runner.auth.start_detached_browser.assert_called_once_with(runner.config)
+    runner.auth.attach_detached_session.assert_not_called()
+    runner.auth.disconnect_session.assert_not_called()
+    runner.auth.launch_detached_session.assert_not_called()
+    runner.player.find_active_video_session.assert_not_called()
+
+
+def test_native_attach_only_during_detection_and_monitoring(runner, detected):
+    playwright = object()
+    session = BrowserSession(detached=True, cdp_url="http://127.0.0.1:9222")
+    auth = runner.auth
+    auth.start_detached_browser.return_value = session
+    redirect = SimpleNamespace(url="https://example.org/login?token=private", title="登录")
+    first = Mock(pages=[redirect, detected.page])
+    second = Mock(pages=[detected.page])
+    contexts = iter([first, second])
+
+    def attach(pw, current):
+        current.context = next(contexts)
+        return current
+
+    auth.attach_detached_session.side_effect = attach
+    auth.disconnect_session.side_effect = lambda current: setattr(current, "context", None)
+    runner._input.side_effect = ["y", "y"]
+    runner.player.find_active_video_session.side_effect = [
+        DetectedVideoSession(False, reason="视频尚未播放"), detected
+    ]
+    runner.navigator.scan_units.return_value = []
+    events = Mock()
+    events.attach_mock(auth.start_detached_browser, "start")
+    events.attach_mock(runner._input, "prompt")
+    events.attach_mock(auth.attach_detached_session, "attach")
+    events.attach_mock(runner.player.find_active_video_session, "detect")
+    events.attach_mock(runner.player.read_status, "monitor")
+    events.attach_mock(auth.disconnect_session, "disconnect")
+    assert runner.run(lambda: nullcontext(playwright)) is RunnerState.COMPLETED
+    assert events.method_calls == [
+        call.start(runner.config),
+        call.prompt(ANY), call.attach(playwright, session), call.detect(first),
+        call.disconnect(session),
+        call.prompt(ANY), call.attach(playwright, session), call.detect(second),
+        call.monitor(detected.page), call.disconnect(session),
+    ]
+    output = "\n".join(item.args[0] for item in runner._print.call_args_list)
+    assert "视频尚未播放" in output and "标签页" in output
+    assert "课程名称" in output and detected.page.url in output
+    assert "https://example.org/login" in output and "token=private" not in output
+    auth.launch_detached_session.assert_not_called()
+    first.close.assert_not_called()
+    second.close.assert_not_called()
+
+
+def test_native_disconnect_on_detection_error_then_monitor_interrupt(runner, detected):
+    session = BrowserSession(context=Mock(), detached=True)
+    runner.auth.start_detached_browser.return_value = session
+    runner.auth.attach_detached_session.return_value = session
+    runner._input.side_effect = ["y", "y"]
+    runner.player.find_active_video_session.side_effect = [RuntimeError("tab closed"), detected]
+    runner.player.read_status.side_effect = KeyboardInterrupt
+    with pytest.raises(KeyboardInterrupt):
+        runner.run(nullcontext)
+    assert runner.auth.disconnect_session.call_args_list == [call(session), call(session)]
+    session.context.close.assert_not_called()
+
+
 @pytest.mark.parametrize("interactive", [True, False])
 def test_detached_disconnect_preserves_window(runner, page, interactive):
     runner.config.interactive = interactive
+    if interactive:
+        del runner.auth.attach_detached_session
     page.url = runner.config.course_url
     context = Mock(pages=[page])
     session = BrowserSession(context=context, detached=True)
@@ -457,6 +557,7 @@ def test_detached_disconnect_preserves_window(runner, page, interactive):
 
 
 def test_detached_disconnect_on_interrupt(runner):
+    del runner.auth.start_detached_browser
     session = BrowserSession(context=Mock(), detached=True)
     runner.auth.launch_detached_session.return_value = session
     runner.run_interactive = Mock(side_effect=KeyboardInterrupt)
@@ -478,6 +579,8 @@ def test_interactive_close_on_exit(runner):
 
 
 def test_legacy_auth_uses_original_context_lifecycle(runner, page):
+    del runner.auth.start_detached_browser
+    del runner.auth.attach_detached_session
     del runner.auth.launch_detached_session
     context = runner.auth.launch_context.return_value
     context.pages = [page]
