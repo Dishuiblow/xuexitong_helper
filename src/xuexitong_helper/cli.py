@@ -29,11 +29,11 @@ def build_parser() -> argparse.ArgumentParser:
     defaults = AppConfig()
     parser = argparse.ArgumentParser(
         prog="xuexitong-helper",
-        description="学习通课程连播与人工认证提醒",
+        description="学习通命令行选课、选择可用倍速，从最小编号的未看课时开始连续自动播放，遇到认证时提醒人工处理。",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
     parser.add_argument("--course-url", default=defaults.course_url, help="课程目录网址")
-    parser.add_argument("--speed", type=_speed, help="指定播放倍速，交互时默认沿用视频当前倍速")
+    parser.add_argument("--speed", type=_speed, help="锁定播放倍速，省略时在交互模式中选择，回车使用最高可用倍速")
     parser.add_argument(
         "--non-interactive", dest="interactive", action="store_false", help="自动扫描课程目录",
     )
