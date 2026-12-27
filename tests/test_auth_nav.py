@@ -140,6 +140,7 @@ def test_launch_detached_session(tmp_path, port, headless, url):
     args = popen.call_args.args[0]
     assert args[0] == "edge.exe"
     assert args[-1] == (url or "https://i.chaoxing.com/")
+    assert "--autoplay-policy=no-user-gesture-required" not in args
     assert set(args) >= {
         "--remote-debugging-port=9321", f"--user-data-dir={profile.resolve()}",
         "--no-first-run", "--no-default-browser-check", *auth_profile._PLAYBACK_ARGS,
@@ -157,6 +158,93 @@ def test_launch_detached_session(tmp_path, port, headless, url):
         browser.contexts[0], browser, popen.return_value, "http://127.0.0.1:9321", detached=True
     )
     popen.return_value.terminate.assert_not_called()
+
+
+def test_native_start_saves_port_and_reuses_live_browser(tmp_path):
+    profile = tmp_path / "new profile"
+    config = AppConfig(profile_dir=str(profile))
+    with (
+        patch.object(auth_profile, "resolve_browser_executable", return_value="edge.exe"),
+        patch("subprocess.Popen") as popen,
+        patch("socket.socket") as socket,
+        patch.object(auth_profile, "_cdp_ready", return_value=True) as ready,
+        patch("playwright.sync_api.BrowserType.connect_over_cdp") as connect,
+    ):
+        socket.return_value.__enter__.return_value.getsockname.return_value = ("127.0.0.1", 9321)
+        first = AuthManager().start_detached_browser(config)
+        assert (profile / ".xuexitong_cdp_port").read_text() == "9321"
+        second = AuthManager().start_detached_browser(config)
+    assert first == BrowserSession(
+        process=popen.return_value, cdp_url="http://127.0.0.1:9321", detached=True
+    )
+    assert second == BrowserSession(cdp_url=first.cdp_url, detached=True, reused_existing=True)
+    assert ready.call_args_list == [call(9321), call(9321)]
+    socket.assert_called_once()
+    popen.assert_called_once()
+    connect.assert_not_called()
+
+
+@pytest.mark.parametrize("saved", ["bad", "65536", "0", "9222"])
+def test_invalid_or_stale_port_is_replaced(tmp_path, saved):
+    port_file = tmp_path / ".xuexitong_cdp_port"
+    port_file.write_text(saved)
+    config = AppConfig(profile_dir=str(tmp_path))
+    with (
+        patch.object(auth_profile, "_start_browser") as start,
+        patch("socket.socket") as socket,
+        patch.object(auth_profile, "_cdp_ready", side_effect=lambda port: port == 9333) as ready,
+    ):
+        socket.return_value.__enter__.return_value.getsockname.return_value = ("127.0.0.1", 9333)
+        session = AuthManager().start_detached_browser(config)
+    start.assert_called_once_with(config, 9333)
+    assert ready.call_args_list == ([call(9222)] if saved == "9222" else []) + [call(9333)]
+    assert not session.reused_existing
+    assert port_file.read_text() == "9333"
+
+
+def test_attach_disconnect_and_reattach_preserves_process():
+    auth = AuthManager()
+    playwright = Mock()
+    connect = playwright.chromium.connect_over_cdp
+    process = Mock()
+    url = "http://127.0.0.1:9222"
+    session = BrowserSession(process=process, cdp_url=url, detached=True)
+    for browser in [Mock(contexts=[Mock()]), Mock(contexts=[Mock()])]:
+        connect.return_value = browser
+        assert auth.attach_detached_session(playwright, session) is session
+        assert auth.attach_detached_session(playwright, session) is session
+        assert session.browser is browser and session.context is browser.contexts[0]
+        auth.disconnect_session(session)
+        auth.disconnect_session(session)
+        browser.close.assert_called_once_with()
+        browser.contexts[0].close.assert_not_called()
+        assert session == BrowserSession(process=process, cdp_url=url, detached=True)
+    assert connect.call_args_list == [call(url), call(url)]
+    assert not process.mock_calls
+
+
+def test_attach_requires_url():
+    playwright = Mock()
+    with pytest.raises(ValueError, match="cdp_url"):
+        AuthManager().attach_detached_session(playwright, BrowserSession())
+    playwright.chromium.connect_over_cdp.assert_not_called()
+
+
+def test_launch_cleanup_on_failed_attach(tmp_path):
+    config = AppConfig(profile_dir=str(tmp_path))
+    playwright = Mock()
+    browser = playwright.chromium.connect_over_cdp.return_value
+    browser.contexts = []
+    browser.new_context.side_effect = Error("context failed")
+    with (
+        patch.object(auth_profile, "_start_browser") as start,
+        patch.object(auth_profile, "_cdp_ready", return_value=True),
+        pytest.raises(Error, match="context failed"),
+    ):
+        AuthManager().launch_detached_session(playwright, config)
+    browser.close.assert_called_once_with()
+    start.return_value.terminate.assert_called_once_with()
+    start.return_value.wait.assert_called_once_with(timeout=2)
 
 
 def test_reuse_detached_session_without_local_installation(tmp_path):
@@ -201,10 +289,13 @@ def test_detached_timeout_cleans_up_new_process(tmp_path):
 
 @pytest.mark.parametrize("detached", [True, False])
 def test_disconnect_preserves_detached_browser(detached):
-    session = BrowserSession(context=Mock(), browser=Mock(), process=Mock(), detached=detached)
+    context, browser = Mock(), Mock()
+    session = BrowserSession(context=context, browser=browser, process=Mock(), detached=detached)
     AuthManager().disconnect_session(session)
-    assert session.context.close.call_count == int(not detached)
-    assert session.browser.close.call_count == int(detached)
+    assert context.close.call_count == int(not detached)
+    assert browser.close.call_count == int(detached)
+    if detached:
+        assert session.context is session.browser is None
     assert not session.process.mock_calls
 
 

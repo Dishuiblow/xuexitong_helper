@@ -21,7 +21,6 @@ _PLAYBACK_ARGS = (
     "--disable-background-timer-throttling",
     "--disable-backgrounding-occluded-windows",
     "--disable-renderer-backgrounding",
-    "--autoplay-policy=no-user-gesture-required",
 )
 
 
@@ -63,10 +62,20 @@ def _cdp_ready(port: int) -> bool:
         return False
 
 
+def _saved_port(path: Path) -> Optional[int]:
+    try:
+        value = path.read_text(encoding="ascii").strip()
+    except (OSError, UnicodeError):
+        return None
+    if not value.isdecimal() or len(value) > 5:
+        return None
+    port = int(value)
+    return port if 1 <= port <= 65535 else None
+
+
 def _start_browser(config: AppConfig, port: int) -> subprocess.Popen:
     executable = resolve_browser_executable(config)
     profile = Path(config.profile_dir).expanduser().resolve()
-    profile.mkdir(parents=True, exist_ok=True)
     args = [
         executable,
         f"--remote-debugging-port={port}",
@@ -85,6 +94,15 @@ def _start_browser(config: AppConfig, port: int) -> subprocess.Popen:
         args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         close_fds=True, **options,
     )
+
+
+def _terminate_failed_launch(process: subprocess.Popen) -> None:
+    process.terminate()
+    try:
+        process.wait(timeout=2)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait()
 
 
 def _on_chaoxing(url: str) -> bool:
@@ -113,7 +131,7 @@ class AuthManager:
         options = dict(
             user_data_dir=str(profile),
             headless=config.headless,
-            args=list(_PLAYBACK_ARGS),
+            args=[*_PLAYBACK_ARGS, "--autoplay-policy=no-user-gesture-required"],
         )
         launch = playwright.chromium.launch_persistent_context
         channels = {"msedge": ("msedge", "chrome"), "chrome": ("chrome",), "chromium": ()}
@@ -125,48 +143,72 @@ class AuthManager:
                 continue
         return launch(**options)
 
-    def launch_detached_session(self, playwright: Any, config: AppConfig) -> BrowserSession:
+    def start_detached_browser(self, config: AppConfig) -> BrowserSession:
+        """Start or reuse the profile's browser without attaching Playwright."""
+        port_file = Path(config.profile_dir).expanduser().resolve() / ".xuexitong_cdp_port"
         port = config.cdp_port
+        if port is not None and not 1 <= port <= 65535:
+            raise ValueError("cdp_port 必须在 1 到 65535 之间")
+
+        candidate = port if port is not None else _saved_port(port_file)
+        if candidate is not None and _cdp_ready(candidate):
+            return BrowserSession(
+                cdp_url=f"http://127.0.0.1:{candidate}", detached=True, reused_existing=True
+            )
+        port_file.parent.mkdir(parents=True, exist_ok=True)
         if port is None:
             with socket.socket() as sock:
                 sock.bind(("127.0.0.1", 0))
                 port = sock.getsockname()[1]
-        elif not 1 <= port <= 65535:
-            raise ValueError("cdp_port 必须在 1 到 65535 之间")
 
         cdp_url = f"http://127.0.0.1:{port}"
-        reuse = config.cdp_port is not None and _cdp_ready(port)
-        process = None if reuse else _start_browser(config, port)
+        process = _start_browser(config, port)
         try:
-            if process is not None:
-                deadline = time.monotonic() + 20
-                while not _cdp_ready(port):
-                    if time.monotonic() >= deadline:
-                        raise TimeoutError(f"等待浏览器 CDP 就绪超时：{cdp_url}")
-                    time.sleep(0.2)
-            browser = playwright.chromium.connect_over_cdp(cdp_url)
-            contexts = browser.contexts
-            context = contexts[0] if contexts else browser.new_context()
-            return BrowserSession(
-                context=context, browser=browser, process=process, cdp_url=cdp_url,
-                detached=True, reused_existing=reuse,
-            )
+            deadline = time.monotonic() + 20
+            while not _cdp_ready(port):
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(f"等待浏览器 CDP 就绪超时：{cdp_url}")
+                time.sleep(0.2)
+            port_file.write_text(str(port), encoding="ascii")
+            return BrowserSession(process=process, cdp_url=cdp_url, detached=True)
         except BaseException:
-            # Only a failed launch owns a process to clean up, including on Ctrl+C.
-            if process is not None:
-                process.terminate()
-                try:
-                    process.wait(timeout=2)
-                except subprocess.TimeoutExpired:
-                    process.kill()
-                    process.wait()
+            _terminate_failed_launch(process)
+            raise
+
+    def attach_detached_session(self, playwright: Any, session: BrowserSession) -> BrowserSession:
+        if not session.cdp_url:
+            raise ValueError("缺少浏览器 cdp_url")
+        if session.browser is not None and session.context is not None:
+            return session
+
+        browser = playwright.chromium.connect_over_cdp(session.cdp_url)
+        try:
+            contexts = browser.contexts
+            session.context = contexts[0] if contexts else browser.new_context()
+        except BaseException:
+            browser.close()
+            raise
+        session.browser = browser
+        return session
+
+    def launch_detached_session(self, playwright: Any, config: AppConfig) -> BrowserSession:
+        session = self.start_detached_browser(config)
+        try:
+            return self.attach_detached_session(playwright, session)
+        except BaseException:
+            if session.process is not None:
+                _terminate_failed_launch(session.process)
             raise
 
     def disconnect_session(self, session: BrowserSession) -> None:
         if session.detached:
             # Closing the CDP client preserves the browser and its default context.
-            if session.browser is not None:
-                session.browser.close()
+            try:
+                if session.browser is not None:
+                    session.browser.close()
+            finally:
+                session.browser = None
+                session.context = None
         else:
             session.context.close()
 
