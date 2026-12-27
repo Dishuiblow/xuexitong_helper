@@ -54,6 +54,11 @@ class AppConfig:
     enable_desktop_toast: bool = True
     state_file: str = "./.xuexitong_state.json"
     selectors_file: Optional[str] = None
+    interactive: bool = True
+    keep_browser_open: bool = True
+    preserve_user_speed: bool = True
+    cdp_port: Optional[int] = None
+    browser_executable: Optional[str] = None
 
 
 @dataclass
@@ -261,11 +266,42 @@ class RunCheckpoint:
     updated_at: str = ""
 
 
+@dataclass
+class BrowserSession:
+    """Browser connection wrapper supporting detached keep-open Edge sessions."""
+
+    context: Any
+    browser: Optional[Any] = None
+    process: Optional[Any] = None
+    cdp_url: Optional[str] = None
+    detached: bool = False
+    reused_existing: bool = False
+
+
+@dataclass
+class DetectedVideoSession:
+    """Result of scanning open browser tabs for an active playing video."""
+
+    is_ready: bool
+    page: Optional[Any] = None
+    frame: Optional[Any] = None
+    page_url: str = ""
+    page_title: str = ""
+    status: Optional[PlaybackStatus] = None
+    reason: str = ""
+
+
 @runtime_checkable
 class AuthManagerProtocol(Protocol):
-    """Manages persistent browser profile and initial manual login."""
+    """Manages persistent browser profile, detached CDP Edge, and manual login."""
 
     def launch_context(self, playwright: Any, config: AppConfig) -> Any: ...
+
+    def launch_detached_session(
+        self, playwright: Any, config: AppConfig
+    ) -> BrowserSession: ...
+
+    def disconnect_session(self, session: BrowserSession) -> None: ...
 
     def is_logged_in(self, page: Any) -> bool: ...
 
@@ -305,6 +341,10 @@ class PlayerControllerProtocol(Protocol):
     """Controls real video playback, mute, 2x speed, and stall recovery."""
 
     def locate_video_frame(self, page: Any) -> Optional[Any]: ...
+
+    def find_active_video_session(
+        self, context_or_pages: Any
+    ) -> DetectedVideoSession: ...
 
     def ensure_playing_and_speed(
         self,
